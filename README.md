@@ -185,6 +185,8 @@ The OAuth2 server supports several command line options for configuration and in
 ### Options
 
 - `--config`, `-c` (string): Path to configuration file (default: "config.yaml")
+- `--dump-config`: Write the effective configuration (YAML file + env overrides) as YAML and exit
+- `--dump-config-output` (string): Destination for `--dump-config` (`-` for stdout, default)
 - `--version`, `-v`: Show version information
 - `--help`, `-h`: Show help information
 
@@ -212,9 +214,15 @@ See the [Environment Variables](#environment-variables-reference) section below 
 ./bin/oauth2-server --help
 ./bin/oauth2-server -h
 
+# Preserve effective config (same file/env as the running instance)
+./bin/oauth2-server --dump-config --dump-config-output preserved.yaml
+# or: CONFIG_FILE=... ./bin/oauth2-server --dump-config > preserved.yaml
+
 # Using environment variable
 CONFIG_FILE=/path/to/config.yaml ./bin/oauth2-server
 ```
+
+`--dump-config` does **not** read memory from an already-running process. Re-run the binary with the **same** `CONFIG_FILE` / env (e.g. `kubectl exec` into the pod) so the dump matches that instance. Output includes secrets.
 
 CIMD (Client-Initiated Metadata Discovery): see [docs/CIMD.md](docs/CIMD.md) for details and a runnable example in `examples/cimd` (run `examples/cimd/serve.sh` and enable `CIMD_ENABLED=true` to test local registration).
 

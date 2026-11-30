@@ -39,6 +39,17 @@ TRUST_PROXY_HEADERS=true
 FORCE_HTTPS=false
 ```
 
+## Dump effective configuration
+
+To capture the resolved config (YAML file + environment overrides) into a preservable file:
+
+```bash
+# Same CONFIG_FILE / env as the running instance
+./bin/oauth2-server --dump-config --dump-config-output preserved.yaml
+```
+
+This exits after writing YAML (including secrets). It reconstructs config by loading file+env again; it does not introspect a live process. Upstream provider settings are included under `upstream_provider:` so a dump can round-trip without those env vars.
+
 ## Configuration Files
 
 See `values.yaml` and `docker-compose.yml` for additional configuration options.

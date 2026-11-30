@@ -8,12 +8,10 @@ import (
 
 // LoadFromEnv loads configuration from environment variables and overrides YAML config
 func (c *Config) LoadFromEnv() {
-	// Server configuration overrides
+	// Server configuration overrides (env wins; keep YAML when env unset)
 	if publicBaseURL := os.Getenv("PUBLIC_BASE_URL"); publicBaseURL != "" {
-		// c.Server.BaseURL = baseURL
 		c.PublicBaseURL = publicBaseURL
-	} else {
-		// Default public base URL for development
+	} else if c.PublicBaseURL == "" {
 		c.PublicBaseURL = "http://localhost:8080"
 	}
 
@@ -21,8 +19,7 @@ func (c *Config) LoadFromEnv() {
 		if portInt, err := strconv.Atoi(port); err == nil {
 			c.Server.Port = portInt
 		}
-	} else {
-		// Default port
+	} else if c.Server.Port == 0 {
 		c.Server.Port = 8080
 	}
 
@@ -48,15 +45,13 @@ func (c *Config) LoadFromEnv() {
 	// Database configuration overrides
 	if storageType := os.Getenv("DATABASE_TYPE"); storageType != "" {
 		c.Database.Type = storageType
-	} else {
-		// Default database type
+	} else if c.Database.Type == "" {
 		c.Database.Type = "memory"
 	}
 
 	if storagePath := os.Getenv("DATABASE_PATH"); storagePath != "" {
 		c.Database.Path = storagePath
-	} else {
-		// Default database path
+	} else if c.Database.Path == "" {
 		c.Database.Path = "oauth2-server.db"
 	}
 

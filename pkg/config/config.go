@@ -102,8 +102,8 @@ type Config struct {
 	Logging  LoggingConfig  `yaml:"logging"`
 	Database DatabaseConfig `yaml:"database"`
 
-	// PublicBaseURL is the public base URL of the server (can be overridden by YAML)
-	PublicBaseURL string
+	// PublicBaseURL is the public base URL of the server (YAML or PUBLIC_BASE_URL)
+	PublicBaseURL string `yaml:"public_base_url,omitempty"`
 
 	// Clients loaded from YAML
 	Clients []ClientConfig `yaml:"clients"`
@@ -111,8 +111,8 @@ type Config struct {
 	// Users loaded from YAML (only used in "local" mode)
 	Users []UserConfig `yaml:"users"`
 
-	// Upstream Provider (only used in "proxy" mode)
-	UpstreamProvider UpstreamProviderConfig
+	// Upstream Provider (only used in "proxy" mode; YAML or UPSTREAM_* env)
+	UpstreamProvider UpstreamProviderConfig `yaml:"upstream_provider,omitempty"`
 
 	// UpstreamPromptPolicy controls how we set/forward the OIDC "prompt" parameter to the upstream provider.
 	UpstreamPromptPolicy UpstreamPromptPolicyConfig `yaml:"upstream_prompt_policy,omitempty"`
@@ -130,11 +130,10 @@ type Config struct {
 	// DPoP (RFC 9449) configuration — opt-in sender-constraining of tokens
 	DPoP *DPoPConfig `yaml:"dpop,omitempty"`
 
-	// Reverse Proxy Configuration (can be overridden by YAML)
-	TrustProxyHeaders bool
-	// PublicBaseURL     string
-	ForceHTTPS     bool
-	TrustedProxies string
+	// Reverse Proxy Configuration (YAML or env)
+	TrustProxyHeaders bool   `yaml:"trust_proxy_headers,omitempty"`
+	ForceHTTPS        bool   `yaml:"force_https,omitempty"`
+	TrustedProxies    string `yaml:"trusted_proxies,omitempty"`
 
 	// envErrors collects non-fatal-to-parse errors from LoadFromEnv for Validate().
 	envErrors []error
@@ -306,11 +305,11 @@ type UserConfig struct {
 
 // UpstreamProviderConfig represents configuration for an upstream OAuth2 provider
 type UpstreamProviderConfig struct {
-	ProviderURL  string
-	ClientID     string
-	ClientSecret string
-	CallbackURL  string
-	Metadata     map[string]interface{}
+	ProviderURL  string                 `yaml:"provider_url,omitempty"`
+	ClientID     string                 `yaml:"client_id,omitempty"`
+	ClientSecret string                 `yaml:"client_secret,omitempty"`
+	CallbackURL  string                 `yaml:"callback_url,omitempty"`
+	Metadata     map[string]interface{} `yaml:"metadata,omitempty"`
 }
 
 // IsEnabled returns whether this client is enabled (defaults to true if not specified)

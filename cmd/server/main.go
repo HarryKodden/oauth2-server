@@ -121,6 +121,8 @@ func main() {
 	var helpShort = flag.Bool("h", false, "Show help information (short)")
 	var configFile = flag.String("config", "config.yaml", "Path to configuration file")
 	var configShort = flag.String("c", "config.yaml", "Path to configuration file (short)")
+	var dumpConfig = flag.Bool("dump-config", false, "Write effective configuration (file+env) as YAML and exit")
+	var dumpConfigOutput = flag.String("dump-config-output", "-", "Destination for --dump-config (- for stdout)")
 
 	// Custom usage function
 	flag.Usage = func() {
@@ -136,6 +138,8 @@ func main() {
 		fmt.Fprintf(flag.CommandLine.Output(), "  %s -c custom.yaml           # Same as above (short form)\n", os.Args[0])
 		fmt.Fprintf(flag.CommandLine.Output(), "  %s --version                # Show version information\n", os.Args[0])
 		fmt.Fprintf(flag.CommandLine.Output(), "  %s -v                       # Same as above (short form)\n", os.Args[0])
+		fmt.Fprintf(flag.CommandLine.Output(), "  %s --dump-config            # Print effective config (file+env) as YAML\n", os.Args[0])
+		fmt.Fprintf(flag.CommandLine.Output(), "  %s --dump-config --dump-config-output preserved.yaml\n", os.Args[0])
 	}
 
 	flag.Parse()
@@ -181,6 +185,14 @@ func main() {
 	// Validate configuration
 	if err := configuration.Validate(); err != nil {
 		log.Fatalf("❌ Invalid configuration: %v", err)
+	}
+
+	if *dumpConfig {
+		fmt.Fprintf(os.Stderr, "Writing effective configuration (includes secrets) to %s\n", *dumpConfigOutput)
+		if err := configuration.DumpYAMLToFile(*dumpConfigOutput); err != nil {
+			log.Fatalf("❌ Failed to dump configuration: %v", err)
+		}
+		return
 	}
 
 	// Access logging configuration correctly:
