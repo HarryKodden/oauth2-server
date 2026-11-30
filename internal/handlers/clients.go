@@ -1,12 +1,16 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"oauth2-server/internal/store/types"
 	"oauth2-server/pkg/config"
 	"strings"
 	"time"
+
+	"github.com/ory/fosite"
+	"gopkg.in/yaml.v3"
 )
 
 // ClientMetadata represents the client registration request
@@ -102,139 +106,235 @@ func (h *RegistrationHandler) HandleClients(w http.ResponseWriter, r *http.Reque
 	}
 }
 
-// handleGetClients handles GET requests for listing or retrieving clients
+// handleGetClients handles GET requests for listing or retrieving clients.
+//
+// Query params on GET /clients/:
+//   - full=1|true     — return full ClientResponse objects from the runtime store
+//   - format=config   — return config.yaml-shaped clients (JSON by default, YAML if Accept includes yaml)
 func (h *RegistrationHandler) handleGetClients(w http.ResponseWriter, r *http.Request, clientID string) {
-	w.Header().Set("Content-Type", "application/json")
-
 	if clientID == "" {
-		// GET /clients - list all client IDs
-		h.log.Printf("🔍 [CLIENTS] Listing all registered clients")
+		h.handleListClients(w, r)
+		return
+	}
 
-		// Get all clients from storage
-		clients, err := h.storage.ListClients(r.Context())
-		if err != nil {
-			h.log.Errorf("❌ [CLIENTS] Failed to list clients: %v", err)
-			http.Error(w, "Failed to list clients", http.StatusInternalServerError)
-			return
-		}
+	h.log.Printf("🔍 [CLIENTS] Retrieving details for client: %s", clientID)
+	client, err := h.storage.GetClient(r.Context(), clientID)
+	if err != nil {
+		h.log.Errorf("❌ [CLIENTS] Client not found: %s", clientID)
+		http.Error(w, "Client not found", http.StatusNotFound)
+		return
+	}
 
-		// Extract client IDs
+	response := h.buildClientResponse(r.Context(), client)
+	h.log.Printf("✅ [CLIENTS] Retrieved details for client: %s", clientID)
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		h.log.Errorf("❌ [CLIENTS] Failed to encode response: %v", err)
+		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
+	}
+}
+
+func (h *RegistrationHandler) handleListClients(w http.ResponseWriter, r *http.Request) {
+	full := queryTruthy(r.URL.Query().Get("full"))
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	wantConfig := format == "config"
+	wantYAML := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "yaml") ||
+		strings.EqualFold(r.URL.Query().Get("output"), "yaml")
+
+	h.log.Printf("🔍 [CLIENTS] Listing registered clients (full=%v format=%s)", full || wantConfig, format)
+
+	clients, err := h.storage.ListClients(r.Context())
+	if err != nil {
+		h.log.Errorf("❌ [CLIENTS] Failed to list clients: %v", err)
+		http.Error(w, "Failed to list clients", http.StatusInternalServerError)
+		return
+	}
+
+	if !full && !wantConfig {
 		clientIDs := make([]string, 0, len(clients))
 		for _, client := range clients {
 			if client != nil && client.GetID() != "" {
 				clientIDs = append(clientIDs, client.GetID())
 			}
 		}
-
 		h.log.Printf("✅ [CLIENTS] Found %d registered clients", len(clientIDs))
-
-		response := map[string]interface{}{
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"client_ids": clientIDs,
 			"count":      len(clientIDs),
-		}
+		})
+		return
+	}
 
-		if err := json.NewEncoder(w).Encode(response); err != nil {
-			h.log.Errorf("❌ [CLIENTS] Failed to encode response: %v", err)
-			http.Error(w, "Failed to encode response", http.StatusInternalServerError)
+	details := make([]ClientResponse, 0, len(clients))
+	for _, client := range clients {
+		if client == nil || client.GetID() == "" {
+			continue
+		}
+		details = append(details, h.buildClientResponse(r.Context(), client))
+	}
+	h.log.Printf("✅ [CLIENTS] Exported %d registered clients", len(details))
+
+	if wantConfig {
+		cfgClients := make([]config.ClientConfig, 0, len(details))
+		for _, d := range details {
+			cfgClients = append(cfgClients, clientResponseToConfig(d))
+		}
+		payload := struct {
+			Clients []config.ClientConfig `json:"clients" yaml:"clients"`
+		}{Clients: cfgClients}
+
+		if wantYAML {
+			w.Header().Set("Content-Type", "application/yaml")
+			enc := yaml.NewEncoder(w)
+			enc.SetIndent(2)
+			if err := enc.Encode(payload); err != nil {
+				h.log.Errorf("❌ [CLIENTS] Failed to encode YAML: %v", err)
+				http.Error(w, "Failed to encode response", http.StatusInternalServerError)
+			}
+			_ = enc.Close()
 			return
 		}
-	} else {
-		// GET /clients/<client-id> - get client details
-		h.log.Printf("🔍 [CLIENTS] Retrieving details for client: %s", clientID)
 
-		client, err := h.storage.GetClient(r.Context(), clientID)
-		if err != nil {
-			h.log.Errorf("❌ [CLIENTS] Client not found: %s", clientID)
-			http.Error(w, "Client not found", http.StatusNotFound)
-			return
-		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(payload)
+		return
+	}
 
-		// Get client secret if available
-		var clientSecret string
-		if !client.IsPublic() {
-			if secret, ok := GetClientSecret(r.Context(), clientID, h.storage, h.secretManager); ok {
-				clientSecret = secret
-			}
-		}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"clients": details,
+		"count":   len(details),
+	})
+}
 
-		// Get attestation config if available
-		var attestationConfig *config.ClientAttestationConfig
-		if config, ok := GetClientAttestationConfig(r.Context(), clientID, h.storage); ok {
-			attestationConfig = config
-		}
+func (h *RegistrationHandler) buildClientResponse(ctx context.Context, client fosite.Client) ClientResponse {
+	clientID := client.GetID()
 
-		// Get claims if client supports it
-		var (
-			claims              string
-			forceAuthentication bool
-			forceConsent        bool
-		)
-		if customClient, ok := client.(*types.CustomClient); ok {
-			if customClient.Claims != nil {
-				claims = strings.Join(customClient.Claims, " ")
-			}
-			forceAuthentication = customClient.ForceAuthentication
-			forceConsent = customClient.ForceConsent
-		}
-
-		authMethod := "client_secret_basic"
-		signingAlg := ""
-		jwksURI := ""
-		var jwks json.RawMessage
-		if customClient, ok := client.(*types.CustomClient); ok {
-			authMethod = customClient.GetTokenEndpointAuthMethod()
-			signingAlg = customClient.TokenEndpointAuthSigningAlgorithm
-			jwksURI = customClient.JSONWebKeysURI
-			if customClient.JSONWebKeys != nil {
-				if raw, err := json.Marshal(customClient.JSONWebKeys); err == nil {
-					jwks = raw
+	var clientSecret string
+	if !client.IsPublic() {
+		if secret, ok := GetClientSecret(ctx, clientID, h.storage, h.secretManager); ok {
+			clientSecret = secret
+		} else if h.config != nil {
+			// Fall back to secrets from the startup config for clients that
+			// were seeded without StoreClientSecret.
+			for _, c := range h.config.Clients {
+				if c.ID == clientID && c.Secret != "" {
+					clientSecret = c.Secret
+					break
 				}
 			}
-		} else if client.IsPublic() {
-			authMethod = "none"
-		}
-
-		// Build response similar to registration response
-		now := time.Now().Unix()
-		response := ClientResponse{
-			ClientID:                          client.GetID(),
-			ClientSecret:                      clientSecret,
-			ClientSecretExpiresAt:             0, // 0 means no expiration
-			ClientIdIssuedAt:                  now,
-			RegistrationAccessToken:           "", // Not implemented
-			RegistrationClientURI:             "", // Not implemented
-			RedirectURIs:                      client.GetRedirectURIs(),
-			TokenEndpointAuthMethod:           authMethod,
-			TokenEndpointAuthSigningAlgorithm: signingAlg,
-			GrantTypes:                        client.GetGrantTypes(),
-			ResponseTypes:                     client.GetResponseTypes(),
-			ClientName:                        "", // Not stored
-			ClientURI:                         "", // Not stored
-			LogoURI:                           "", // Not stored
-			Scope:                             strings.Join(client.GetScopes(), " "),
-			Claims:                            claims,
-			Contacts:                          []string{}, // Not stored
-			TermsOfServiceURI:                 "",         // Not stored
-			PolicyURI:                         "",         // Not stored
-			JwksURI:                           jwksURI,
-			Jwks:                              jwks,
-			SoftwareID:                        "", // Not stored
-			SoftwareVersion:                   "", // Not stored
-			ForceAuthentication:               forceAuthentication,
-			ForceConsent:                      forceConsent,
-			Audience:                          client.GetAudience(),
-			AttestationConfig:                 attestationConfig,
-			Public:                            client.IsPublic(),
-		}
-
-		h.log.Printf("✅ [CLIENTS] Retrieved details for client: %s", clientID)
-
-		if err := json.NewEncoder(w).Encode(response); err != nil {
-			h.log.Errorf("❌ [CLIENTS] Failed to encode response: %v", err)
-			http.Error(w, "Failed to encode response", http.StatusInternalServerError)
-			return
 		}
 	}
+
+	var attestationConfig *config.ClientAttestationConfig
+	if att, ok := GetClientAttestationConfig(ctx, clientID, h.storage); ok {
+		attestationConfig = att
+	} else if h.config != nil && h.config.Attestation != nil {
+		for i := range h.config.Attestation.Clients {
+			if h.config.Attestation.Clients[i].ClientID == clientID {
+				cfg := h.config.Attestation.Clients[i]
+				attestationConfig = &cfg
+				break
+			}
+		}
+	}
+
+	var (
+		claims              string
+		forceAuthentication bool
+		forceConsent        bool
+		authMethod          = "client_secret_basic"
+		signingAlg          string
+		jwksURI             string
+		jwks                json.RawMessage
+	)
+	if customClient, ok := client.(*types.CustomClient); ok {
+		if customClient.Claims != nil {
+			claims = strings.Join(customClient.Claims, " ")
+		}
+		forceAuthentication = customClient.ForceAuthentication
+		forceConsent = customClient.ForceConsent
+		authMethod = customClient.GetTokenEndpointAuthMethod()
+		signingAlg = customClient.TokenEndpointAuthSigningAlgorithm
+		jwksURI = customClient.JSONWebKeysURI
+		if customClient.JSONWebKeys != nil {
+			if raw, err := json.Marshal(customClient.JSONWebKeys); err == nil {
+				jwks = raw
+			}
+		}
+	} else if client.IsPublic() {
+		authMethod = "none"
+	}
+
+	return ClientResponse{
+		ClientID:                          clientID,
+		ClientSecret:                      clientSecret,
+		ClientSecretExpiresAt:             0,
+		ClientIdIssuedAt:                  time.Now().Unix(),
+		RedirectURIs:                      client.GetRedirectURIs(),
+		TokenEndpointAuthMethod:           authMethod,
+		TokenEndpointAuthSigningAlgorithm: signingAlg,
+		GrantTypes:                        client.GetGrantTypes(),
+		ResponseTypes:                     client.GetResponseTypes(),
+		Scope:                             strings.Join(client.GetScopes(), " "),
+		Claims:                            claims,
+		JwksURI:                           jwksURI,
+		Jwks:                              jwks,
+		ForceAuthentication:               forceAuthentication,
+		ForceConsent:                      forceConsent,
+		Audience:                          client.GetAudience(),
+		AttestationConfig:                 attestationConfig,
+		Public:                            client.IsPublic(),
+	}
+}
+
+func clientResponseToConfig(d ClientResponse) config.ClientConfig {
+	scopes := filterEmpty(strings.Fields(d.Scope))
+	claims := filterEmpty(strings.Fields(d.Claims))
+	jwks := ""
+	if len(d.Jwks) > 0 {
+		jwks = string(d.Jwks)
+	}
+	return config.ClientConfig{
+		ID:                                d.ClientID,
+		Secret:                            d.ClientSecret,
+		Name:                              d.ClientName,
+		RedirectURIs:                      d.RedirectURIs,
+		GrantTypes:                        d.GrantTypes,
+		ResponseTypes:                     d.ResponseTypes,
+		Scopes:                            scopes,
+		Claims:                            claims,
+		ForceAuthentication:               d.ForceAuthentication,
+		ForceConsent:                      d.ForceConsent,
+		Audience:                          d.Audience,
+		TokenEndpointAuthMethod:           d.TokenEndpointAuthMethod,
+		TokenEndpointAuthSigningAlgorithm: d.TokenEndpointAuthSigningAlgorithm,
+		JwksURI:                           d.JwksURI,
+		Jwks:                              jwks,
+		Public:                            d.Public,
+		AttestationConfig:                 d.AttestationConfig,
+	}
+}
+
+func queryTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func filterEmpty(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // handleDeleteClient handles DELETE requests for removing clients

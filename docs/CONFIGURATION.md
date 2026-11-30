@@ -41,14 +41,30 @@ FORCE_HTTPS=false
 
 ## Dump effective configuration
 
-To capture the resolved config (YAML file + environment overrides) into a preservable file:
+To capture the resolved **startup** config (YAML file + environment overrides) into a preservable file:
 
 ```bash
 # Same CONFIG_FILE / env as the running instance
 ./bin/oauth2-server --dump-config --dump-config-output preserved.yaml
 ```
 
-This exits after writing YAML (including secrets). It reconstructs config by loading file+env again; it does not introspect a live process. Upstream provider settings are included under `upstream_provider:` so a dump can round-trip without those env vars.
+This exits after writing YAML (including secrets). It reconstructs config by loading file+env again; it does not introspect a live process. Upstream provider settings are included under `upstream_provider:` so a dump can round-trip without those env vars. In proxy/upstream mode, `users` are irrelevant; prefer exporting **runtime store clients** (below).
+
+## Export registered clients from a running instance
+
+Dynamically registered clients live in the configured store (memory/sqlite/postgres). With the registration API enabled, export them via:
+
+```bash
+# Full JSON details (includes recoverable secrets)
+curl -sS -H "X-API-Key: $API_KEY" \
+  "$OAUTH2_SERVER_URL/clients/?full=1"
+
+# config.yaml-shaped clients as YAML (paste under clients:)
+curl -sS -H "X-API-Key: $API_KEY" -H "Accept: application/yaml" \
+  "$OAUTH2_SERVER_URL/clients/?format=config" -o clients.yaml
+```
+
+Requires `ENABLE_REGISTRATION_API=true` and a valid `API_KEY`. Secrets are returned when stored encrypted at registration time, or when the client was seeded from startup config.
 
 ## Configuration Files
 

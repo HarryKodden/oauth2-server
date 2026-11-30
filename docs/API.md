@@ -100,7 +100,7 @@ oauth2_attestation_verification_duration_seconds{method="jwt"}
 | `/revoke` | POST | Token revocation | RFC 6749 |
 | `/userinfo` | GET | UserInfo endpoint (requires Authorization header) | OIDC Core |
 | `/register` | POST | Dynamic client registration (with audience and attestation support) |
-| `/clients` | GET | List registered client IDs |
+| `/clients` | GET | List registered client IDs (`?full=1` for full details; `?format=config` for config.yaml-shaped export) |
 | `/clients/{id}` | GET | Get client details |
 | `/clients/{id}` | PUT | Full client replace (optional `client_secret` rotation) |
 | `/clients/{id}` | PATCH | Selective client update (e.g. `redirect_uris` only) |

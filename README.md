@@ -224,6 +224,14 @@ CONFIG_FILE=/path/to/config.yaml ./bin/oauth2-server
 
 `--dump-config` does **not** read memory from an already-running process. Re-run the binary with the **same** `CONFIG_FILE` / env (e.g. `kubectl exec` into the pod) so the dump matches that instance. Output includes secrets.
 
+To export **runtime registered clients** from a live instance (store), use the registration API:
+
+```bash
+curl -sS -H "X-API-Key: $API_KEY" "$OAUTH2_SERVER_URL/clients/?full=1"
+curl -sS -H "X-API-Key: $API_KEY" -H "Accept: application/yaml" \
+  "$OAUTH2_SERVER_URL/clients/?format=config" -o clients.yaml
+```
+
 CIMD (Client-Initiated Metadata Discovery): see [docs/CIMD.md](docs/CIMD.md) for details and a runnable example in `examples/cimd` (run `examples/cimd/serve.sh` and enable `CIMD_ENABLED=true` to test local registration).
 
 ## Deployment
