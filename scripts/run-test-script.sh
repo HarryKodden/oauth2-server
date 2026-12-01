@@ -57,6 +57,15 @@ if echo "$SCRIPT" | grep -q "storage_consistency"; then
         log "❌ $SCRIPT failed"
         exit 1
     fi
+elif echo "$SCRIPT" | grep -q "g052"; then
+    log "🧪 Detected AARC-G052 test — self-managed AS1 + mock AS2"
+    if bash "tests/$SCRIPT"; then
+        log "✅ $SCRIPT passed"
+        exit 0
+    else
+        log "❌ $SCRIPT failed"
+        exit 1
+    fi
 elif echo "$SCRIPT" | grep -q "proxy"; then
     log "🔄 Detected proxy test script - starting mock provider and proxy server"
     

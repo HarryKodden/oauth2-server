@@ -130,6 +130,13 @@ type Config struct {
 	// DPoP (RFC 9449) configuration — opt-in sender-constraining of tokens
 	DPoP *DPoPConfig `yaml:"dpop,omitempty"`
 
+	// RemoteIssuers are trusted remote Authorization Servers (AS2) for AARC-G052
+	// proxied token introspection. Separate from UpstreamProvider (login IdP).
+	RemoteIssuers []RemoteIssuerConfig `yaml:"remote_issuers,omitempty"`
+
+	// G052 optional fallbacks for unknown / unsupported token issuers.
+	G052 *G052Config `yaml:"g052,omitempty"`
+
 	// Reverse Proxy Configuration (YAML or env)
 	TrustProxyHeaders bool   `yaml:"trust_proxy_headers,omitempty"`
 	ForceHTTPS        bool   `yaml:"force_https,omitempty"`
@@ -386,6 +393,10 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("proxy mode requires upstream_provider.provider_url to be configured either in config.yaml or via UPSTREAM_PROVIDER_URL environment variable")
 		}
 		// Users can be configured in proxy mode but will be ignored
+	}
+
+	if err := c.validateRemoteIssuers(); err != nil {
+		return err
 	}
 
 	// Validate clients

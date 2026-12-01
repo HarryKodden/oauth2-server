@@ -39,6 +39,27 @@ TRUST_PROXY_HEADERS=true
 FORCE_HTTPS=false
 ```
 
+## AARC-G052 remote issuers
+
+Trusted remote Authorization Servers for [proxied token introspection](AARC-G052.md):
+
+```yaml
+remote_issuers:
+  - issuer_url: https://as2.example.org
+    introspection_endpoint: https://as2.example.org/introspect  # optional
+    client_id: oauth2-server-as-rs
+    client_secret: secret
+    claim_renaming: {}
+    claim_mapping: {}
+    drop_claims: []
+
+g052:
+  fallback_issuer_unknown_token_issuer: ""
+  fallback_issuer_unsupported_token_issuer: ""
+```
+
+This is independent of `upstream_provider` / `UPSTREAM_*` (login proxy IdP).
+
 ## Dump effective configuration
 
 To capture the resolved **startup** config (YAML file + environment overrides) into a preservable file:

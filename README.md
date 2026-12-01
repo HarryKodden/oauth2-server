@@ -156,6 +156,7 @@ A feature-rich OAuth2 and OpenID Connect server focused on API capabilities, sup
 - **Security**: JWT-based tokens, PKCE, HTTPS, proxy-aware, rate limiting, CORS
 - **Management**: Dynamic client registration via API (with audience support, force authentication/consent flags, and attestation configuration); PUT/PATCH updates on `/clients/{id}`
 - **Token Introspection**: `/introspect` endpoint returns all standard fields, including `aud` as a JSON array and attestation metadata for attested clients
+- **AARC-G052 Proxied Introspection**: Trusted `remote_issuers` for foreign JWT introspection; local/proxy tokens always report this AS as `iss` (see [docs/AARC-G052.md](docs/AARC-G052.md))
 - **Token Statistics**: `/token/stats` endpoint provides statistics about issued, active, revoked, and expired tokens
 
 ## Setup Instructions
@@ -285,6 +286,7 @@ Testing test_client_registration.sh              ... ✅ PASSED
 Testing test_complete_flow.sh                    ... ✅ PASSED
 Testing test_device_flow.sh                      ... ✅ PASSED
 Testing test_dpop.sh                             ... ✅ PASSED
+Testing test_g052_proxied_introspection.sh       ... ✅ PASSED
 Testing test_introspection.sh                    ... ✅ PASSED
 Testing test_introspection_jwt_client_assertion.sh ... ✅ PASSED
 Testing test_oauth2_flow.sh                      ... ✅ PASSED
@@ -314,7 +316,7 @@ Testing test_userinfo.sh                         ... ✅ PASSED
 Testing test_validation.sh                       ... ✅ PASSED
 
 ════════════════════════════════════════════════════════════════
-📊 Test Summary: 39 passed, 0 failed
+📊 Test Summary: 40 passed, 0 failed
 ════════════════════════════════════════════════════════════════
 ✅ All tests passed!
 ```

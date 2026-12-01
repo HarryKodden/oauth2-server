@@ -141,72 +141,22 @@ func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	tokenTypeHint := r.FormValue("token_type_hint")
 	h.Log.Debugf("🔍 Introspection details: token_present=%t, token_type_hint=%s", token != "", tokenTypeHint)
 
-	// Check if this is a proxy token and handle upstream introspection
+	// Local proxy tokens issued by this AS (AARC-G052: iss MUST be this AS, not upstream IdP).
+	// remote_issuers (G052 AS2) are handled later after local lookup fails — do not conflate with UpstreamProvider.
 	if token != "" {
-		h.Log.Debugf("🔍 Checking if token is a proxy token")
+		h.Log.Debugf("🔍 Checking if token is a local proxy token")
 
-		// First check AccessTokenToIssuerStateMap for proxy tokens (device_code, authorization_code)
 		if h.AccessTokenToIssuerStateMap != nil {
 			if mappingJSON, exists := (*h.AccessTokenToIssuerStateMap)[token]; exists {
-				h.Log.Printf("✅ [INTROSPECT] Detected proxy token in AccessTokenToIssuerStateMap, parsing mapping: %s", mappingJSON)
+				h.Log.Printf("✅ [INTROSPECT] Detected local proxy token in AccessTokenToIssuerStateMap")
 				var mapping map[string]interface{}
 				if err := json.Unmarshal([]byte(mappingJSON), &mapping); err != nil {
 					h.Log.Errorf("❌ [INTROSPECT] Failed to parse proxy token mapping: %v", err)
 					http.Error(w, "failed to parse proxy token mapping", http.StatusInternalServerError)
 					return
 				}
-
-				// Build response with basic fields
-				response := map[string]interface{}{
-					"active":          true,
-					"client_id":       mapping["client_id"],
-					"issuer_state":    mapping["issuer_state"],
-					"token_type":      "bearer",
-					"proxy_token":     token,
-					"issued_by_proxy": true,
-					"proxy_server":    "oauth2-server",
-				}
-
-				// Extract upstream token claims if available
-				if upstreamTokens, ok := mapping["upstream_tokens"].(map[string]interface{}); ok {
-					if accessToken, ok := upstreamTokens["access_token"].(string); ok && accessToken != "" {
-						h.Log.Debugf("🔍 [INTROSPECT] Extracting claims from upstream access token")
-
-						// Parse JWT without verification to extract claims (already verified by upstream)
-						claims := h.parseJWTClaims(accessToken)
-						if claims != nil {
-							// Add standard OAuth2 introspection fields from upstream token
-							if sub, ok := claims["sub"].(string); ok {
-								response["sub"] = sub
-							}
-							if scope, ok := claims["scope"].(string); ok {
-								response["scope"] = scope
-							}
-							if exp, ok := claims["exp"].(float64); ok {
-								response["exp"] = int64(exp)
-							}
-							if iat, ok := claims["iat"].(float64); ok {
-								response["iat"] = int64(iat)
-							}
-							if iss, ok := claims["iss"].(string); ok {
-								response["iss"] = iss
-							}
-							if aud, ok := claims["aud"]; ok {
-								response["aud"] = aud
-							}
-							h.Log.Debugf("✅ [INTROSPECT] Added upstream token claims to response")
-						}
-					}
-
-					// Also check if scope is in the token response (some providers include it)
-					if scope, ok := upstreamTokens["scope"].(string); ok && scope != "" {
-						if _, hasScope := response["scope"]; !hasScope {
-							response["scope"] = scope
-						}
-					}
-				}
-
-				w.Header().Set("Content-Type", "application/json")
+				response := h.buildLocalProxyIntrospectionResponse(mapping, token)
+				w.Header().Set("Content-Type", "application/json;charset=UTF-8")
 				if err := json.NewEncoder(w).Encode(response); err != nil {
 					h.Log.Errorf("❌ [INTROSPECT] Failed to encode response: %v", err)
 				}
@@ -214,107 +164,13 @@ func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			}
 		}
 
-		upstreamAccessToken, _, _, _, err := h.Storage.GetUpstreamTokenMapping(r.Context(), token)
-		if err != nil {
-			h.Log.Debugf("🔍 Token is not a proxy token (lookup failed: %v)", err)
-			// In proxy mode, if there's no mapping, this might be a public client token
-			// that wasn't proxied. Try upstream introspection directly.
-			if h.Config.IsProxyMode() {
-				h.Log.Infof("🔄 [PROXY-INTROSPECT] No proxy token mapping found, but in proxy mode - trying upstream introspection for public client token")
-				h.performUpstreamIntrospection(w, r, token, tokenTypeHint)
-				return
-			}
+		// Persistent upstream mappings identify our proxy tokens but Fosite remains the
+		// authoritative local introspector (client_id/exp/scope). Do not short-circuit to
+		// upstream AS introspection here — that would leak upstream iss (G052 gap).
+		if _, _, _, _, err := h.Storage.GetUpstreamTokenMapping(r.Context(), token); err == nil {
+			h.Log.Debugf("🔍 Token has upstream mapping; continuing with local Fosite introspection")
 		} else {
-			h.Log.Infof("🔄 [PROXY-INTROSPECT] Token is a proxy token, performing upstream introspection")
-
-			// Get upstream provider configuration
-			if h.Config.UpstreamProvider.Metadata == nil {
-				h.Log.Errorf("❌ [PROXY-INTROSPECT] Upstream provider metadata not configured")
-				http.Error(w, "upstream provider not configured", http.StatusBadGateway)
-				return
-			}
-
-			introspectEndpoint, _ := h.Config.UpstreamProvider.Metadata["introspection_endpoint"].(string)
-			if introspectEndpoint == "" {
-				h.Log.Errorf("❌ [PROXY-INTROSPECT] Upstream introspection_endpoint not available in metadata")
-				http.Error(w, "upstream introspection_endpoint not available", http.StatusBadGateway)
-				return
-			}
-
-			h.Log.Debugf("🔗 [PROXY-INTROSPECT] Upstream introspection endpoint: %s", introspectEndpoint)
-
-			// Create upstream introspection request
-			upstreamForm := make(url.Values)
-			upstreamForm.Set("token", upstreamAccessToken)
-			if tokenTypeHint != "" {
-				upstreamForm.Set("token_type_hint", tokenTypeHint)
-			}
-
-			upstreamReq, err := http.NewRequest("POST", introspectEndpoint, strings.NewReader(upstreamForm.Encode()))
-			if err != nil {
-				h.Log.Errorf("❌ [PROXY-INTROSPECT] Failed to create upstream introspection request: %v", err)
-				http.Error(w, "failed to create upstream introspection request", http.StatusInternalServerError)
-				return
-			}
-
-			upstreamReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			if h.Config.UpstreamProvider.ClientID != "" && h.Config.UpstreamProvider.ClientSecret != "" {
-				upstreamReq.SetBasicAuth(h.Config.UpstreamProvider.ClientID, h.Config.UpstreamProvider.ClientSecret)
-				h.Log.Debugf("🔐 [PROXY-INTROSPECT] Added basic auth for upstream client: %s", h.Config.UpstreamProvider.ClientID)
-			}
-
-			h.Log.Infof("🚀 [PROXY-INTROSPECT] Sending introspection request to upstream endpoint")
-			client := &http.Client{Timeout: 30 * time.Second}
-			resp, err := client.Do(upstreamReq)
-			if err != nil {
-				h.Log.Errorf("❌ [PROXY-INTROSPECT] Upstream introspection request failed: %v", err)
-				http.Error(w, "upstream introspection request failed", http.StatusBadGateway)
-				return
-			}
-			defer resp.Body.Close()
-
-			h.Log.Infof("📥 [PROXY-INTROSPECT] Upstream introspection response status: %d", resp.StatusCode)
-
-			respBody, err := io.ReadAll(resp.Body)
-			if err != nil {
-				h.Log.Errorf("❌ [PROXY-INTROSPECT] Failed to read upstream introspection response: %v", err)
-				http.Error(w, "failed to read upstream response", http.StatusInternalServerError)
-				return
-			}
-
-			h.Log.Debugf("📄 [PROXY-INTROSPECT] Upstream introspection response body: %s", string(respBody))
-
-			// Parse upstream response
-			var upstreamResponse map[string]interface{}
-			if err := json.Unmarshal(respBody, &upstreamResponse); err != nil {
-				h.Log.Errorf("❌ [PROXY-INTROSPECT] Failed to parse upstream introspection response as JSON: %v", err)
-				http.Error(w, "failed to parse upstream response", http.StatusInternalServerError)
-				return
-			}
-
-			// Check if upstream token is active
-			if active, ok := upstreamResponse["active"].(bool); ok && active {
-				h.Log.Debugf("✅ [PROXY-INTROSPECT] Upstream token is active")
-
-				// Add proxy server information to the response
-				upstreamResponse["issued_by_proxy"] = true
-				upstreamResponse["proxy_server"] = "oauth2-server"
-
-				// Add proxy token information
-				upstreamResponse["proxy_token"] = token
-
-				h.Log.Debugf("✅ [PROXY-INTROSPECT] Enhanced upstream response with proxy information")
-			} else {
-				h.Log.Debugf("⚠️ [PROXY-INTROSPECT] Upstream token is not active")
-			}
-
-			// Return upstream introspection response directly
-			w.Header().Set("Content-Type", "application/json;charset=UTF-8")
-			w.WriteHeader(resp.StatusCode)
-			json.NewEncoder(w).Encode(upstreamResponse)
-
-			h.Log.Infof("✅ [PROXY-INTROSPECT] Proxy introspection response completed successfully")
-			return
+			h.Log.Debugf("🔍 Token is not a local proxy token")
 		}
 	}
 
@@ -401,19 +257,28 @@ func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		h.Log.Errorf("❌ Error creating introspection request: %v", err)
 
-		// Provide more specific error information
-		switch err.Error() {
-		case "request_unauthorized":
+		errName := err.Error()
+		if rfcErr, ok := err.(*fosite.RFC6749Error); ok {
+			errName = rfcErr.ErrorField
+		}
+		switch errName {
+		case "request_unauthorized", fosite.ErrRequestUnauthorized.ErrorField:
 			h.Log.Errorf("❌ Client authentication failed for introspection")
-			h.Log.Debugf("🔍 This usually means: 1) Missing/invalid client credentials, 2) Client not authorized for introspection, 3) Wrong auth method")
+			h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
+			return
 		case "invalid_request":
 			h.Log.Errorf("❌ Invalid introspection request format")
+			h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
+			return
 		default:
 			h.Log.Errorf("❌ Introspection error details: %v", err)
+			// Token unknown locally — try AARC-G052 remote issuer routing.
+			if h.tryG052ProxiedIntrospection(w, r, token, tokenTypeHint) {
+				return
+			}
+			h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
+			return
 		}
-
-		h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
-		return
 	}
 
 	// Capture the response to add issuer_state
@@ -426,6 +291,13 @@ func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		h.Log.Errorf("❌ Error parsing introspection response: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
+	}
+
+	// Local miss (active=false) → G052 remote / inactive
+	if active, ok := response["active"].(bool); !ok || !active {
+		if h.tryG052ProxiedIntrospection(w, r, token, tokenTypeHint) {
+			return
+		}
 	}
 
 	// Debug: Log all response keys and values
@@ -521,6 +393,9 @@ func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+
+	// This AS is the issuer for locally minted / proxy tokens.
+	h.forceLocalIssuer(response)
 
 	h.Log.Debugf("Response response: %v", response)
 
