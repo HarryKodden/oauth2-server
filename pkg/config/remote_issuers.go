@@ -22,15 +22,55 @@ type RemoteIssuerConfig struct {
 
 	// ClaimRenaming renames claim keys in the remote introspection response (from → to).
 	// Protected claims (iss, exp, iat, nbf, token_type, client_id, jti) are never renamed.
+	// Use the original claim name as the key.
 	ClaimRenaming map[string]string `yaml:"claim_renaming,omitempty" json:"claim_renaming,omitempty"`
 
-	// ClaimMapping copies values from one claim key to another (source → destination)
-	// without removing the source (unless also listed in DropClaims / ClaimRenaming).
-	ClaimMapping map[string]string `yaml:"claim_mapping,omitempty" json:"claim_mapping,omitempty"`
+	// ClaimMapping translates claim *values*, not claim names.
+	// See ClaimMapping. If a claim is also renamed, mapping keys use the original name.
+	ClaimMapping ClaimMapping `yaml:"claim_mapping,omitempty" json:"claim_mapping,omitempty"`
 
-	// DropClaims removes claim keys from the remote response after rename/map.
+	// DropClaims removes claim keys from the remote response (by original name).
 	// Protected claims cannot be dropped.
 	DropClaims []string `yaml:"drop_claims,omitempty" json:"drop_claims,omitempty"`
+}
+
+// ClaimMapping holds value translation for string and string-array claims.
+type ClaimMapping struct {
+	// Strings maps claim name → (old value → new value).
+	Strings map[string]map[string]string `yaml:"strings,omitempty" json:"strings,omitempty"`
+
+	// StringArrays maps claim name → (old value → list of replacement values).
+	// A single entitlement can expand to multiple values; unlisted values pass through.
+	StringArrays map[string]map[string][]string `yaml:"string_arrays,omitempty" json:"string_arrays,omitempty"`
+}
+
+// TranslateString returns the mapped value for a string claim, or the original if unmapped.
+func (m ClaimMapping) TranslateString(claim, value string) string {
+	cm, found := m.Strings[claim]
+	if !found {
+		return value
+	}
+	if transformed, ok := cm[value]; ok {
+		return transformed
+	}
+	return value
+}
+
+// TranslateStringSlice maps each value; a mapped entry may expand to multiple strings.
+func (m ClaimMapping) TranslateStringSlice(claim string, values []string) []string {
+	cm, found := m.StringArrays[claim]
+	if !found {
+		return values
+	}
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if transformed, ok := cm[v]; ok {
+			out = append(out, transformed...)
+		} else {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // G052Config holds optional fallbacks for AARC-G052 proxied introspection.

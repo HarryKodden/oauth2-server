@@ -30,9 +30,25 @@ remote_issuers:
     introspection_endpoint: https://as2.example.org/introspect
     client_id: oauth2-server-as-rs
     client_secret: secret
+    # Rename claim *keys* (use original names)
     claim_renaming:
-      eduperson_entitlement: entitlements
-    claim_mapping: {}
+      weird_groups: groups
+      user_id: username
+    # Translate claim *values* (not key→key copy)
+    claim_mapping:
+      strings:
+        sub:
+          one-sub: other-sub
+      string_arrays:
+        entitlements:
+          hpc:
+            - compute
+        weird_groups:
+          all-users:
+            - users
+          special-users:
+            - admins
+            - dev
     drop_claims:
       - nonce
 
@@ -45,8 +61,6 @@ g052:
 v1: configure remote issuers via **YAML only** (no public registration API). OpenID Federation may later *resolve* endpoints for an already-trusted issuer; it does not establish trust by itself.
 
 ## Lab / evaluation checklist
-
-Mirrors the TIP e2e proof script (`scripts/aarc-g052-e2e.sh` in the TIP project):
 
 | # | Check | Expected |
 |---|--------|----------|

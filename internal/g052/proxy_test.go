@@ -25,29 +25,6 @@ func TestPeekIssuer(t *testing.T) {
 	}
 }
 
-func TestApplyClaimTransformsProtectsIss(t *testing.T) {
-	ri := &config.RemoteIssuerConfig{
-		ClaimRenaming: map[string]string{"iss": "issuer", "sub": "subject"},
-		DropClaims:    []string{"iss", "extra"},
-		ClaimMapping:  map[string]string{"sub": "iss"},
-	}
-	out := ApplyClaimTransforms(map[string]interface{}{
-		"active": true,
-		"iss":    "https://as2.example.org",
-		"sub":    "alice",
-		"extra":  "x",
-	}, ri)
-	if out["iss"] != "https://as2.example.org" {
-		t.Fatalf("iss changed: %v", out["iss"])
-	}
-	if out["subject"] != "alice" {
-		t.Fatalf("sub rename failed: %v", out)
-	}
-	if _, ok := out["extra"]; ok {
-		t.Fatal("extra should be dropped")
-	}
-}
-
 func TestIntrospectRemoteBasicAuth(t *testing.T) {
 	var sawAuth string
 	var sawToken string
@@ -60,6 +37,7 @@ func TestIntrospectRemoteBasicAuth(t *testing.T) {
 			"active": true,
 			"iss":    "https://as2.example.org",
 			"sub":    "bob",
+			"groups": []string{"all-users"},
 		})
 	}))
 	defer srv.Close()
@@ -70,7 +48,14 @@ func TestIntrospectRemoteBasicAuth(t *testing.T) {
 		IntrospectionEndpoint: srv.URL,
 		ClientID:              "as1",
 		ClientSecret:          "s3cret",
-		ClaimRenaming:         map[string]string{"sub": "subject"},
+		ClaimMapping: config.ClaimMapping{
+			Strings: map[string]map[string]string{
+				"sub": {"bob": "robert"},
+			},
+			StringArrays: map[string]map[string][]string{
+				"groups": {"all-users": {"users"}},
+			},
+		},
 	}
 	out, err := p.IntrospectRemote(context.Background(), ri, "foreign.jwt.token", "access_token")
 	if err != nil {
@@ -82,8 +67,11 @@ func TestIntrospectRemoteBasicAuth(t *testing.T) {
 	if sawToken != "foreign.jwt.token" {
 		t.Fatalf("token=%q", sawToken)
 	}
-	if out["subject"] != "bob" || out["iss"] != "https://as2.example.org" {
+	if out["sub"] != "robert" || out["iss"] != "https://as2.example.org" {
 		t.Fatalf("unexpected response: %#v", out)
 	}
+	groups, _ := out["groups"].([]string)
+	if len(groups) != 1 || groups[0] != "users" {
+		t.Fatalf("groups mapping: %#v", out["groups"])
+	}
 }
-

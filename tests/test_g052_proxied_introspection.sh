@@ -2,7 +2,7 @@
 # End-to-end proof of AARC-G052 OAuth 2.0 Proxied Token Introspection
 # https://aarc-community.org/guidelines/aarc-g052/
 #
-# Topology (aligned with TIP lab script / G052 Figure 1):
+# Topology (G052 Figure 1):
 #   Client mints JWT at AS2 (mock)          → foreign access token (iss=AS2)
 #   RS client                                → AS1 (this oauth2-server) /introspect
 #   AS1                                      → AS2 /introspect (proxied)
@@ -20,8 +20,8 @@ AS2="http://127.0.0.1:${AS2_PORT}"
 
 RS_ID="backend-client"
 RS_SECRET="backend-client-secret"
-TIP_AS2_ID="as1-rs-client"
-TIP_AS2_SECRET="as1-rs-secret"
+AS1_TO_AS2_ID="as1-rs-client"
+AS1_TO_AS2_SECRET="as1-rs-secret"
 
 PASS=0
 FAIL=0
@@ -84,7 +84,7 @@ echo
 # ---------------------------------------------------------------------------
 bold "0) Start mock AS2 + AS1 with remote_issuers"
 # ---------------------------------------------------------------------------
-python3 - "$AS2_PORT" "$TIP_AS2_ID" "$TIP_AS2_SECRET" "$AS2" <<'PY' >"$WORKDIR/as2.log" 2>&1 &
+python3 - "$AS2_PORT" "$AS1_TO_AS2_ID" "$AS1_TO_AS2_SECRET" "$AS2" <<'PY' >"$WORKDIR/as2.log" 2>&1 &
 import base64, json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
@@ -161,8 +161,8 @@ database:
 remote_issuers:
   - issuer_url: ${AS2}
     introspection_endpoint: ${AS2}/introspect
-    client_id: ${TIP_AS2_ID}
-    client_secret: ${TIP_AS2_SECRET}
+    client_id: ${AS1_TO_AS2_ID}
+    client_secret: ${AS1_TO_AS2_SECRET}
 clients:
   - id: backend-client
     secret: backend-client-secret
@@ -233,7 +233,7 @@ PY
 PASS=$((PASS + 1))
 
 # Control: AS2 native introspection
-code=$(http_code POST "$AS2/introspect" -u "${TIP_AS2_ID}:${TIP_AS2_SECRET}" -d "token=${TOKEN}")
+code=$(http_code POST "$AS2/introspect" -u "${AS1_TO_AS2_ID}:${AS1_TO_AS2_SECRET}" -d "token=${TOKEN}")
 assert_eq "AS2 native introspection HTTP 200" "200" "$code"
 ACTIVE=$(python3 -c "import json; print(json.load(open('$WORKDIR/body.json'))['active'])")
 assert_eq "AS2 reports active=True" "True" "$ACTIVE"
@@ -242,25 +242,7 @@ assert_eq "AS2 reports active=True" "True" "$ACTIVE"
 bold "6) G052 §2.4 — Unauthorised introspection → HTTP 401"
 # ---------------------------------------------------------------------------
 code=$(http_code POST "$AS1/introspect" -u "backend-client:wrong-secret" -d "token=${TOKEN}")
-# Fosite may return 401 or 400 for bad client; G052 wants 401 for unauthorised.
-# Our handler requires *some* auth and fosite validates credentials.
-if [[ "$code" == "401" || "$code" == "400" ]]; then
-  # Prefer 401; accept fosite invalid_client as long as not 200 active
-  if [[ "$code" == "401" ]]; then
-    assert_eq "bad RS credentials → 401" "401" "$code"
-  else
-    ACTIVE=$(python3 -c "import json; print(json.load(open('$WORKDIR/body.json')).get('active',''))" 2>/dev/null || echo "")
-    if [[ "$ACTIVE" == "True" ]]; then
-      red "  FAIL  bad credentials must not yield active token"
-      FAIL=$((FAIL + 1))
-    else
-      green "  PASS  bad RS credentials rejected (HTTP $code)"
-      PASS=$((PASS + 1))
-    fi
-  fi
-else
-  assert_eq "bad RS credentials → 401" "401" "$code"
-fi
+assert_eq "bad RS credentials → 401" "401" "$code"
 
 code=$(http_code POST "$AS1/introspect" -d "token=${TOKEN}")
 assert_eq "missing client auth → 401" "401" "$code"

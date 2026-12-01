@@ -49,8 +49,10 @@ remote_issuers:
     introspection_endpoint: https://as2.example.org/introspect  # optional
     client_id: oauth2-server-as-rs
     client_secret: secret
-    claim_renaming: {}
-    claim_mapping: {}
+    claim_renaming: {}   # original_name → new_name
+    claim_mapping:       # value translation (not key→key copy)
+      strings: {}        # claim → { old_value: new_value }
+      string_arrays: {}  # claim → { old_value: [new, values] }
     drop_claims: []
 
 g052:

@@ -63,7 +63,11 @@ func TestG052RemoteProxySuccess(t *testing.T) {
 				IntrospectionEndpoint: remote.URL,
 				ClientID:              "as1-rs",
 				ClientSecret:          "secret",
-				ClaimRenaming:         map[string]string{"sub": "subject"},
+				ClaimMapping: config.ClaimMapping{
+					Strings: map[string]map[string]string{
+						"sub": {"alice": "ALICE"},
+					},
+				},
 			}},
 		},
 		Log: logrus.New(),
@@ -86,8 +90,8 @@ func TestG052RemoteProxySuccess(t *testing.T) {
 	if body["iss"] != "https://as2.example.org" {
 		t.Fatalf("iss=%v", body["iss"])
 	}
-	if body["subject"] != "alice" {
-		t.Fatalf("rename failed: %#v", body)
+	if body["sub"] != "ALICE" {
+		t.Fatalf("claim value mapping failed: %#v", body)
 	}
 }
 
