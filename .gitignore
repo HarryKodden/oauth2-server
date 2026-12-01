@@ -30,3 +30,10 @@ mock.pid
 mock_provider.log
 TODO.md
 tests/loadtester
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.Python

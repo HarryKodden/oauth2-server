@@ -8,7 +8,7 @@
 [![GitHub release](https://img.shields.io/github/release/eduwallet/oauth2-server.svg)](https://github.com/eduwallet/oauth2-server/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A feature-rich OAuth2 and OpenID Connect server focused on API capabilities, supporting multiple flows, dynamic client registration, token exchange, audience management, and introspection.
+A feature-rich OAuth2 and OpenID Connect server focused on API capabilities, supporting multiple flows, dynamic client registration, token exchange, audience management, introspection, and AARC-G052 proxied token introspection.
 
 ## Key Features
 
@@ -81,6 +81,14 @@ A feature-rich OAuth2 and OpenID Connect server focused on API capabilities, sup
 - **Protected resources**: `/userinfo` requires `Authorization: DPoP` + matching proof (`ath`) for bound tokens
 - **Discovery**: Advertises `dpop_signing_alg_values_supported` (and `dpop_nonce_required` when nonce mode is on)
 
+### 🔁 AARC-G052 Proxied Token Introspection
+- **AS1 for Resource Servers**: RSes trust this authorization server; it remains the issuer for downstream clients
+- **Remote issuers**: Configure trusted AS2s via `remote_issuers` (YAML); foreign JWTs are routed by `iss` and introspected remotely (RFC 7662)
+- **Local / proxy tokens**: Tokens issued by this AS always report `iss` as `PUBLIC_BASE_URL` (never the upstream IdP)
+- **Claim transforms**: Optional `claim_renaming`, value `claim_mapping` (`strings` / `string_arrays`), and `drop_claims`
+- **Safe defaults**: Unknown or opaque tokens → `200` with `active: false`; missing client auth → `401`
+- **Docs & tests**: See [docs/AARC-G052.md](docs/AARC-G052.md) and `tests/test_g052_proxied_introspection.sh`
+
 ### 🛡️ Trust Anchor Management
 - **Dynamic Certificate Upload**: Upload X.509 trust anchor certificates via API
 - **Certificate Validation**: Automatic PEM format and X.509 validation
@@ -106,6 +114,8 @@ A feature-rich OAuth2 and OpenID Connect server focused on API capabilities, sup
 - ✅ **RFC 8414** - Authorization Server Metadata
 - ✅ **RFC 9449** - OAuth 2.0 Demonstrating Proof of Possession (DPoP)
 - ✅ **OpenID Connect Core 1.0**
+- ✅ **RFC 7662** - OAuth 2.0 Token Introspection
+- ✅ **AARC-G052** - OAuth 2.0 Proxied Token Introspection
 - ✅ **draft-ietf-oauth-attestation-based-client-auth-07** - OAuth 2.0 Attestation-Based Client Authentication
 - ✅ **OpenID 4 Verifiable Credential Issuance 1.0** - `issuer_state` parameter support
 
@@ -113,6 +123,7 @@ A feature-rich OAuth2 and OpenID Connect server focused on API capabilities, sup
 - 🛡️ **Trust Anchor Management API** - Dynamic certificate management for attestation validation
 - 🔐 **Privileged Client Audience Inclusion** - Automatic audience management for attestation-enabled clients enabling privileged client token introspection
 - 🔑 **DPoP** - Opt-in sender-constrained access tokens (`DPOP_ENABLED`)
+- 🔁 **AARC-G052** - Proxied introspection to configured remote issuers (`remote_issuers`)
 
 ### Production Features
 - ✅ Kubernetes native
@@ -142,6 +153,7 @@ A feature-rich OAuth2 and OpenID Connect server focused on API capabilities, sup
   - `test_proxy_dpop_par.sh`: Proxy PAR carries `dpop_jkt` through `request_uri` to token binding
   - `test_attestation_privileged_audience.sh`: Validates privileged client audience inclusion for attestation-enabled clients
   - `test_rfc7523_private_key_jwt.sh`: RFC 7523 `private_key_jwt` token request, signature/claims checks, and `jti` replay rejection
+  - `test_g052_proxied_introspection.sh`: AARC-G052 local/remote introspection, claim preservation, 401, and `active: false` paths
   - `test_introspection_jwt_client_assertion.sh`: Validates JWT client assertion authentication for token introspection
   - `test_refresh_token_basic.sh`: Basic refresh token functionality testing
   - `test_refresh_token_exchange.sh`: Advanced refresh token exchange testing
