@@ -2,16 +2,30 @@ package utils
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 )
 
+// ValidateClientRedirectURI checks a requested redirect_uri against registered URIs.
+// Exact matches always succeed. Registered URIs may also contain '*' as a single
+// path-segment wildcard (e.g. https://suite/test/a/*/callback for OIDF aliases).
 func ValidateClientRedirectURI(requestedURI string, registeredURIs []string) bool {
 	for _, registeredURI := range registeredURIs {
 		if requestedURI == registeredURI {
 			return true
 		}
+		if strings.Contains(registeredURI, "*") && matchRedirectWildcard(registeredURI, requestedURI) {
+			return true
+		}
 	}
 	return false
+}
+
+func matchRedirectWildcard(pattern, requested string) bool {
+	// Escape everything, then turn each literal \* back into a single-segment match.
+	re := "^" + strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, `[^/]+`) + "$"
+	matched, err := regexp.MatchString(re, requested)
+	return err == nil && matched
 }
 
 // GetRequestBaseURL determines the base URL from the HTTP request, considering proxy headers

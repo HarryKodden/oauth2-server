@@ -126,23 +126,33 @@ perform_auth_flow() {
             local userinfo_response=$(curl -s -X GET "$BASE_URL/userinfo" \
                 -H "Authorization: Bearer $access_token")
 
-            # Check if UserInfo worked
-            if echo "$userinfo_response" | jq -e '.username' >/dev/null 2>&1; then
-                echo "✅ UserInfo endpoint working" >&2
-                local username=$(echo "$userinfo_response" | jq -r '.username')
-                local email=$(echo "$userinfo_response" | jq -r '.email')
-                echo "   Username: $username" >&2
-                echo "   Email: $email" >&2
-                
-                # Verify username matches TEST_USERNAME
-                if [ "$username" != "$TEST_USERNAME" ]; then
-                    echo "❌ UserInfo username mismatch: expected '$TEST_USERNAME', got '$username'" >&2
-                    return 1
-                fi
-                echo "✅ UserInfo username verified: $username" >&2
-            else
+            # OIDC Core: UserInfo always returns sub; profile/email claims follow granted scopes
+            if ! echo "$userinfo_response" | jq -e '.sub' >/dev/null 2>&1; then
                 echo "❌ UserInfo failed: $userinfo_response" >&2
                 return 1
+            fi
+            echo "✅ UserInfo endpoint working" >&2
+            local sub=$(echo "$userinfo_response" | jq -r '.sub')
+            local preferred=$(echo "$userinfo_response" | jq -r '.preferred_username // empty')
+            local email=$(echo "$userinfo_response" | jq -r '.email // empty')
+            echo "   sub=$sub preferred_username=$preferred email=$email" >&2
+
+            if echo " $scope " | grep -q " profile "; then
+                if [ -z "$preferred" ]; then
+                    echo "❌ UserInfo missing preferred_username for profile scope" >&2
+                    return 1
+                fi
+                if [ "$preferred" != "$TEST_USERNAME" ]; then
+                    echo "❌ UserInfo preferred_username mismatch: expected '$TEST_USERNAME', got '$preferred'" >&2
+                    return 1
+                fi
+                echo "✅ UserInfo preferred_username verified: $preferred" >&2
+            fi
+            if echo " $scope " | grep -q " email "; then
+                if [ -z "$email" ] || [ "$email" = "null" ]; then
+                    echo "❌ UserInfo missing email for email scope" >&2
+                    return 1
+                fi
             fi
 
             # Introspect token to verify scopes

@@ -128,12 +128,17 @@ func (h *ClaimsHandler) extractClaimsFromRequest(r *http.Request) ClaimsData {
 		issuer = fmt.Sprintf("http://localhost:%d", h.Config.Server.Port)
 	}
 
+	subject := user.ID
+	if subject == "" {
+		subject = user.Username
+	}
+
 	claimsData := ClaimsData{
 		ClientID: clientID,
 		AuthTime: now.Format("2006-01-02 15:04:05 MST"),
 		Scopes:   scopes,
 		UserClaims: UserClaimsData{
-			Subject:   user.Username,
+			Subject:   subject,
 			Username:  user.Username,
 			Name:      user.Name,
 			Email:     user.Email,

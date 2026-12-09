@@ -45,24 +45,14 @@ func (h *UserInfoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Extract bearer or DPoP access token
-	authHeader := r.Header.Get("Authorization")
-	if authHeader == "" {
+	// OIDC Core §5.3.1: access token via Authorization header OR form/body access_token
+	scheme, token, ok := extractUserInfoAccessToken(r)
+	if !ok {
 		if h.Metrics != nil {
 			h.Metrics.RecordUserinfoRequest("error", "missing_auth_header")
 		}
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "Missing authorization header", http.StatusUnauthorized)
-		return
-	}
-
-	scheme, token, ok := extractAccessTokenFromAuth(authHeader)
-	if !ok {
-		if h.Metrics != nil {
-			h.Metrics.RecordUserinfoRequest("error", "invalid_auth_header")
-		}
-		w.Header().Set("WWW-Authenticate", "Bearer, DPoP")
-		http.Error(w, "Invalid authorization header format", http.StatusUnauthorized)
+		http.Error(w, "Missing access token", http.StatusUnauthorized)
 		return
 	}
 	if !strings.EqualFold(scheme, "Bearer") && !strings.EqualFold(scheme, dpop.AuthScheme) {
@@ -174,20 +164,26 @@ func (h *UserInfoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if found {
 		h.Log.Printf("✅ UserInfo: Found user: %s (%s)", user.Username, user.Name)
-		userInfo = map[string]interface{}{
-			"sub":      user.ID,
-			"name":     user.Name,
-			"email":    user.Email,
-			"username": user.Username,
+		// OIDC Core 5.3.2: UserInfo "sub" MUST equal the ID Token "sub"
+		// (session subject), not a re-derived profile field.
+		sub := subject
+		if sub == "" {
+			sub = user.ID
 		}
-
-		// Add the issuer state from the authorization request if available in the session
-		if defaultSession, ok := session.(*openid.DefaultSession); ok && defaultSession.Headers != nil && defaultSession.Headers.Extra != nil {
-			if issuerState, ok := defaultSession.Headers.Extra["issuer_state"].(string); ok && issuerState != "" {
-				// issuer_state moved to introspection endpoint - no longer included in userinfo
-				h.Log.Printf("ℹ️ UserInfo: issuer_state available but moved to introspection endpoint: %s", issuerState)
+		if sub == "" {
+			sub = user.Username
+		}
+		userInfo = BuildUserInfoClaims(user, sub, requester.GetGrantedScopes())
+		if defaultSession, ok := session.(*openid.DefaultSession); ok {
+			applyRequestedUserInfoClaims(userInfo, user, defaultSession)
+			if defaultSession.Headers != nil && defaultSession.Headers.Extra != nil {
+				if issuerState, ok := defaultSession.Headers.Extra["issuer_state"].(string); ok && issuerState != "" {
+					// issuer_state moved to introspection endpoint - no longer included in userinfo
+					h.Log.Printf("ℹ️ UserInfo: issuer_state available but moved to introspection endpoint: %s", issuerState)
+				}
 			}
 		}
+		h.Log.Printf("🔍 UserInfo: granted scopes=%v claim keys=%v", requester.GetGrantedScopes(), claimKeys(userInfo))
 	} else {
 		h.Log.Errorf("❌ UserInfo: User not found for subject='%s', username='%s'", subject, username)
 		if h.Metrics != nil {
@@ -206,24 +202,37 @@ func (h *UserInfoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(userInfo)
 }
 
+func claimKeys(claims map[string]interface{}) []string {
+	keys := make([]string, 0, len(claims))
+	for k := range claims {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// extractUserInfoAccessToken implements OIDC Core §5.3.1: Authorization Bearer/DPoP
+// header, or access_token in the POST body / form / query.
+func extractUserInfoAccessToken(r *http.Request) (scheme, token string, ok bool) {
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		return extractAccessTokenFromAuth(authHeader)
+	}
+	_ = r.ParseForm()
+	if t := strings.TrimSpace(r.FormValue("access_token")); t != "" {
+		return "Bearer", t, true
+	}
+	return "", "", false
+}
+
 // handleProxyUserinfo forwards userinfo requests to the upstream userinfo endpoint,
 // using the mapped upstream access token instead of the proxy token.
 func (h *UserInfoHandler) handleProxyUserinfo(w http.ResponseWriter, r *http.Request) {
 	h.Log.Printf("🔄 [PROXY] Starting upstream userinfo request")
 
-	// Extract the proxy access token from Authorization header (Bearer or DPoP)
-	authHeader := r.Header.Get("Authorization")
-	if authHeader == "" {
-		h.Log.Errorf("❌ [PROXY] Missing authorization header in userinfo request")
-		http.Error(w, "authorization required", http.StatusUnauthorized)
-		return
-	}
-
-	scheme, proxyToken, ok := extractAccessTokenFromAuth(authHeader)
+	scheme, proxyToken, ok := extractUserInfoAccessToken(r)
 	if !ok || (!strings.EqualFold(scheme, "Bearer") && !strings.EqualFold(scheme, dpop.AuthScheme)) {
-		h.Log.Errorf("❌ [PROXY] Invalid authorization header format")
+		h.Log.Errorf("❌ [PROXY] Missing or invalid access token in userinfo request")
 		w.Header().Set("WWW-Authenticate", "Bearer, DPoP")
-		http.Error(w, "invalid authorization header", http.StatusUnauthorized)
+		http.Error(w, "authorization required", http.StatusUnauthorized)
 		return
 	}
 	h.Log.Printf("🔑 [PROXY] Received proxy token (%s): %s...", scheme, proxyToken[:min(20, len(proxyToken))]+"...")

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"oauth2-server/internal/auth"
 	"strings"
 	"time"
 
@@ -371,6 +372,33 @@ func (h *TokenHandler) createProxyTokensForRefresh(w http.ResponseWriter, r *htt
 	proxySession.Subject = clientID
 	proxySession.Username = clientID
 
+	// Mint proxy tokens via client_credentials (same pattern as auth-code / device / exchange).
+	// Using grant type refresh_token here makes Fosite's refresh handler reject the request with
+	// invalid_grant because HandleTokenEndpointRequest was never run for this AccessRequest.
+	grantTypes := client.GetGrantTypes()
+	hasClientCredentials := false
+	for _, gt := range grantTypes {
+		if gt == "client_credentials" {
+			hasClientCredentials = true
+			break
+		}
+	}
+	if !hasClientCredentials {
+		client = &auth.GrantTypeWrapper{
+			Client:          client,
+			ExtraGrantTypes: []string{"client_credentials"},
+		}
+		h.Log.Debugf("🔄 [PROXY-REFRESH] Wrapped client with client_credentials grant type")
+	}
+	if client.IsPublic() {
+		client = &auth.PublicClientWrapper{
+			Client: client,
+		}
+		h.Log.Debugf("🔄 [PROXY-REFRESH] Wrapped public client to appear confidential")
+	}
+
+	ctx = context.WithValue(ctx, proxyTokenContextKey, true)
+
 	// Create access request for proxy token generation
 	accessRequest := fosite.NewAccessRequest(proxySession)
 	var scopeArgs fosite.Arguments
@@ -381,10 +409,22 @@ func (h *TokenHandler) createProxyTokensForRefresh(w http.ResponseWriter, r *htt
 	}
 	accessRequest.RequestedScope = scopeArgs
 	accessRequest.GrantedScope = scopeArgs
+	if issueRefreshToken {
+		hasOffline := false
+		for _, s := range accessRequest.GrantedScope {
+			if s == "offline_access" {
+				hasOffline = true
+				break
+			}
+		}
+		if !hasOffline {
+			accessRequest.GrantedScope = append(accessRequest.GrantedScope, "offline_access")
+		}
+	}
 	accessRequest.RequestedAudience = fosite.Arguments{}
 	accessRequest.GrantedAudience = fosite.Arguments{}
 	accessRequest.Client = client
-	accessRequest.GrantTypes = fosite.Arguments{"refresh_token"}
+	accessRequest.GrantTypes = fosite.Arguments{"client_credentials"}
 
 	dpopJKT, ok := h.applyProxyDPoP(w, r, proxySession)
 	if !ok {

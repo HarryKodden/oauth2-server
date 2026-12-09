@@ -76,18 +76,25 @@ echo "Client registration response: $CLIENT_RESPONSE"
 
 # Extract client_id using grep/sed instead of jq for more robust parsing
 CLIENT_ID=$(echo "$CLIENT_RESPONSE" | grep -o '"client_id":"[^"]*"' | cut -d'"' -f4)
+CLIENT_SECRET=$(echo "$CLIENT_RESPONSE" | grep -o '"client_secret":"[^"]*"' | cut -d'"' -f4)
 if [ -z "$CLIENT_ID" ]; then
     echo "❌ Failed to extract client_id from response"
     echo "Response: $CLIENT_RESPONSE"
     exit 1
 fi
+if [ -z "$CLIENT_SECRET" ]; then
+    echo "❌ Failed to extract client_secret from response (required for PAR client auth)"
+    echo "Response: $CLIENT_RESPONSE"
+    exit 1
+fi
 echo "✅ Client registered with ID: $CLIENT_ID"
 
-# Step 2: Test PAR request
+# Step 2: Test PAR request (RFC 9126 requires client authentication)
 echo ""
 echo "🧪 Step 2: Testing PAR request..."
 PAR_RESPONSE=$(curl -s -X POST "$SERVER_URL/authorize" \
     -H "Content-Type: application/x-www-form-urlencoded" \
+    -u "$CLIENT_ID:$CLIENT_SECRET" \
     -d "client_id=$CLIENT_ID&response_type=code&scope=openid%20profile&redirect_uri=${SERVER_URL}/callback&state=test-state")
 
 echo "PAR Response: $PAR_RESPONSE"

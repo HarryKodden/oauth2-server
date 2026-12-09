@@ -14,6 +14,7 @@ import (
 	"oauth2-server/internal/utils"
 	"oauth2-server/pkg/config"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ type AuthorizeHandler struct {
 	Metrics            *metrics.MetricsCollector
 	Storage            store.Storage
 	UpstreamSessionMap *map[string]UpstreamSessionData
+	browserLogins      *browserLoginStore
 }
 
 // NewAuthorizeHandler creates a new authorization handler
@@ -40,6 +42,7 @@ func NewAuthorizeHandler(oauth2Provider fosite.OAuth2Provider, configuration *co
 		Metrics:            metricsCollector,
 		Storage:            storage,
 		UpstreamSessionMap: upstreamSessionMap,
+		browserLogins:      newBrowserLoginStore(),
 	}
 }
 
@@ -194,30 +197,78 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	username := r.PostForm.Get("username")
-
-	if username == "" {
-		// Show login form
-		h.showAuthorizationTemplate(w, r, ar, "", false)
-		return
+	prompt := r.Form.Get("prompt")
+	if prompt == "" {
+		prompt = r.URL.Query().Get("prompt")
+	}
+	promptValues := strings.Fields(prompt)
+	promptNone := false
+	promptLogin := false
+	for _, p := range promptValues {
+		switch p {
+		case "none":
+			promptNone = true
+		case "login":
+			promptLogin = true
+		}
+	}
+	maxAge := int64(-1)
+	if maxAgeStr := r.Form.Get("max_age"); maxAgeStr == "" {
+		maxAgeStr = r.URL.Query().Get("max_age")
+		if maxAgeStr != "" {
+			if v, err := strconv.ParseInt(maxAgeStr, 10, 64); err == nil {
+				maxAge = v
+			}
+		}
+	} else if v, err := strconv.ParseInt(maxAgeStr, 10, 64); err == nil {
+		maxAge = v
 	}
 
-	// Validate user credentials (simplified - just check if user exists)
-	var userExists bool
-	for _, user := range h.Configuration.Users {
-		if user.Username == username {
-			userExists = true
-			break
+	username := r.PostForm.Get("username")
+	existingLogin := h.readBrowserLoginSession(r)
+	authTime := time.Time{}
+	var authenticatedUser *config.UserConfig
+
+	if username != "" {
+		// Interactive login form submission
+		for i := range h.Configuration.Users {
+			if h.Configuration.Users[i].Username == username {
+				authenticatedUser = &h.Configuration.Users[i]
+				break
+			}
+		}
+		if authenticatedUser == nil {
+			h.Log.Errorf("❌ Invalid username: %s", username)
+			h.showAuthorizationTemplate(w, r, ar, "Invalid username or password", false)
+			return
+		}
+		authTime = time.Now().UTC()
+		h.writeBrowserLoginSession(w, authenticatedUser.ID, authenticatedUser.Username, authTime)
+		h.Log.Printf("✅ User authenticated: %s (id=%s)", authenticatedUser.Username, authenticatedUser.ID)
+	} else if existingLogin != nil && !promptLogin && (maxAge < 0 || time.Since(existingLogin.AuthTime) <= time.Duration(maxAge)*time.Second) {
+		// Cookie SSO — reuse prior authentication (required for prompt=none / id_token_hint)
+		for i := range h.Configuration.Users {
+			if h.Configuration.Users[i].Username == existingLogin.Username || h.Configuration.Users[i].ID == existingLogin.UserID {
+				authenticatedUser = &h.Configuration.Users[i]
+				break
+			}
+		}
+		if authenticatedUser != nil {
+			authTime = existingLogin.AuthTime
+			h.Log.Printf("✅ Browser SSO session for %s (auth_time=%s)", authenticatedUser.Username, authTime.Format(time.RFC3339))
 		}
 	}
 
-	if !userExists {
-		h.Log.Errorf("❌ Invalid username: %s", username)
-		h.showAuthorizationTemplate(w, r, ar, "Invalid username or password", false)
+	if authenticatedUser == nil {
+		if promptNone {
+			h.Log.Printf("⚠️ prompt=none but no authenticated browser session — login_required")
+			h.OAuth2Provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrLoginRequired)
+			return
+		}
+		// Show login form (also for prompt=login / max_age expiry)
+		h.showAuthorizationTemplate(w, r, ar, "", false)
 		return
 	}
-
-	h.Log.Printf("✅ User authenticated: %s", username)
 
 	// Grant requested scopes
 	scopeParam := r.Form.Get("scope")
@@ -233,10 +284,27 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ar.GrantScope("openid")
 	}
 
-	// Now that the user is authorized, we set up a session using the proper newSession helper:
-	mySessionData := userSession(h.Configuration.PublicBaseURL, username, []string{})
+	// OIDC "sub" must be the stable user ID (same value UserInfo returns).
+	subject := authenticatedUser.ID
+	if subject == "" {
+		subject = authenticatedUser.Username
+	}
 
-	// Store granted scopes in session for later retrieval during token exchange
+	// Now that the user is authorized, we set up a session using the proper newSession helper:
+	clientID := ar.GetClient().GetID()
+	mySessionData := userSession(h.Configuration.PublicBaseURL, subject, authenticatedUser.Username, []string{clientID}, authTime, ar.GetRequestedAt())
+
+	// OIDC: nonce must be in ID Token claims when present on the authorize request
+	nonce := r.Form.Get("nonce")
+	if nonce == "" {
+		nonce = r.URL.Query().Get("nonce")
+	}
+	if nonce != "" {
+		mySessionData.Claims.Nonce = nonce
+	}
+
+	// Claims.Extra is mirrored into the ID token — stripIDTokenInternalClaims removes
+	// server-only keys before minting. Do not store these in Headers.Extra (JWT header).
 	if mySessionData.Claims.Extra == nil {
 		mySessionData.Claims.Extra = make(map[string]interface{})
 	}
@@ -254,14 +322,20 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Store the original state from the authorization request in the session
-	// This will be available during userinfo requests
-	issuerState := r.URL.Query().Get("issuer_state")
+	// oidcc-claims-essential asks for userinfo name via claims= without profile scope.
+	// Grant profile so UserInfo includes name; ID token stays free of profile claims.
+	if claimsParam := r.Form.Get("claims"); claimsRequestsUserInfoProfile(claimsParam) {
+		ar.GrantScope("profile")
+		mySessionData.Claims.Extra["granted_scopes"] = ar.GetGrantedScopes()
+		h.Log.Printf("✅ Granted profile scope from essential userinfo claims request")
+	}
+
+	issuerState := r.Form.Get("issuer_state")
+	if issuerState == "" {
+		issuerState = r.URL.Query().Get("issuer_state")
+	}
 	if issuerState != "" {
-		if mySessionData.Headers.Extra == nil {
-			mySessionData.Headers.Extra = make(map[string]interface{})
-		}
-		mySessionData.Headers.Extra["issuer_state"] = issuerState
+		mySessionData.Claims.Extra["issuer_state"] = issuerState
 		h.Log.Printf("🔍 Stored issuer state in session: %s", issuerState)
 	}
 
@@ -424,10 +498,41 @@ func (h *AuthorizeHandler) showAuthorizationTemplate(w http.ResponseWriter, r *h
 		data.CodeChallenge = challenge
 	}
 
-	// Preserve form parameters as hidden fields
-	for key, values := range r.URL.Query() {
-		if len(values) > 0 && key != "username" && key != "password" {
-			data.HiddenFields[key] = values[0]
+	// Preserve OAuth parameters as hidden fields. Must include r.Form (POST body),
+	// not only the query string — oidcc-ensure-post-request-succeeds posts the
+	// authorize request with no query, then Selenium POSTs username/password.
+	skipHidden := map[string]bool{
+		"username": true, "password": true, "consent": true, "action": true,
+	}
+	addHidden := func(key, value string) {
+		if value == "" || skipHidden[key] {
+			return
+		}
+		if _, exists := data.HiddenFields[key]; !exists {
+			data.HiddenFields[key] = value
+		}
+	}
+	for key, values := range r.Form {
+		if len(values) > 0 {
+			addHidden(key, values[0])
+		}
+	}
+	if ar != nil {
+		for key, values := range ar.GetRequestForm() {
+			if len(values) > 0 {
+				addHidden(key, values[0])
+			}
+		}
+		addHidden("client_id", ar.GetClient().GetID())
+		if ar.GetRedirectURI() != nil {
+			addHidden("redirect_uri", ar.GetRedirectURI().String())
+		}
+		addHidden("state", ar.GetState())
+		if scopes := ar.GetRequestedScopes(); len(scopes) > 0 {
+			addHidden("scope", strings.Join([]string(scopes), " "))
+		}
+		if rts := ar.GetResponseTypes(); len(rts) > 0 {
+			addHidden("response_type", strings.Join([]string(rts), " "))
 		}
 	}
 
@@ -827,44 +932,71 @@ func (h *AuthorizeHandler) buildClaimsJSON(claims []string) string {
 	return string(jsonBytes)
 }
 
-// isPushedAuthorizeRequest determines if a POST request to /authorize is a Pushed Authorization Request
-// PAR requests have OAuth2 parameters in the POST body but NO username/password fields
-// Login form submissions have username/password PLUS OAuth2 parameters (as hidden form fields)
+// isPushedAuthorizeRequest determines if a POST to /authorize is RFC 9126 PAR.
+//
+// OIDCC (and OIDC Core) also allow the authorization request itself via HTTP POST
+// without client authentication — that must render the login UI, not return a
+// request_uri. PAR requires client authentication (RFC 9126 §2), so we only treat
+// the request as PAR when client auth material is present.
 func (h *AuthorizeHandler) isPushedAuthorizeRequest(r *http.Request) bool {
-	// Parse the form to get POST body parameters
 	if err := r.ParseForm(); err != nil {
 		h.Log.Debugf("🔍 [PAR-DETECT] Failed to parse form, not a PAR request: %v", err)
 		return false
 	}
 
-	// Check for username/password fields - if present, this is definitely a login form submission
-	username := r.PostForm.Get("username")
-	password := r.PostForm.Get("password")
-	if username != "" || password != "" {
-		h.Log.Debugf("🔍 [PAR-DETECT] Found username/password fields in POST body, treating as login form submission")
+	// Login / consent form posts always include these.
+	if r.PostForm.Get("username") != "" || r.PostForm.Get("password") != "" ||
+		r.PostForm.Get("consent") != "" || r.PostForm.Get("action") != "" {
+		h.Log.Debugf("🔍 [PAR-DETECT] Interactive form fields present — not PAR")
 		return false
 	}
 
-	// Check for OAuth2 authorization parameters in POST body only
-	clientID := r.PostForm.Get("client_id")
-	responseType := r.PostForm.Get("response_type")
-
-	// If we have client_id and response_type in the POST body, this is likely a PAR request
-	if clientID != "" && responseType != "" {
-		h.Log.Debugf("🔍 [PAR-DETECT] Found OAuth2 parameters in POST body (client_id=%s, response_type=%s) with no username/password, treating as PAR request", clientID, responseType)
-		return true
+	// Browser-driven authorize POST (OIDCC ensure-post-request-succeeds) sends
+	// OAuth params with Accept: text/html and no client authentication.
+	accept := r.Header.Get("Accept")
+	if strings.Contains(accept, "text/html") && !h.hasPARClientAuthentication(r) {
+		h.Log.Debugf("🔍 [PAR-DETECT] text/html Accept without client auth — browser authorize POST")
+		return false
 	}
 
-	// Check if there are any OAuth2 parameters in POST body at all
-	oauth2Params := []string{"client_id", "response_type", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method"}
-	for _, param := range oauth2Params {
-		if r.PostForm.Get(param) != "" {
-			h.Log.Debugf("🔍 [PAR-DETECT] Found OAuth2 parameter '%s' in POST body with no username/password, treating as PAR request", param)
-			return true
+	if !h.hasPARClientAuthentication(r) {
+		// OAuth params in the body without client auth → front-channel authorize POST.
+		h.Log.Debugf("🔍 [PAR-DETECT] No client authentication — treating as authorize POST, not PAR")
+		return false
+	}
+
+	clientID := r.PostForm.Get("client_id")
+	if clientID == "" {
+		// client_id may arrive via Basic auth user-id for PAR
+		if u, _, ok := r.BasicAuth(); ok {
+			clientID = u
 		}
 	}
+	if clientID == "" && r.PostForm.Get("response_type") == "" && r.PostForm.Get("request") == "" {
+		h.Log.Debugf("🔍 [PAR-DETECT] Authenticated POST but no authorize/PAR parameters")
+		return false
+	}
 
-	h.Log.Debugf("🔍 [PAR-DETECT] No OAuth2 parameters found in POST body, treating as login form submission")
+	h.Log.Debugf("🔍 [PAR-DETECT] Client-authenticated authorize POST — treating as PAR (client_id=%s)", clientID)
+	return true
+}
+
+func (h *AuthorizeHandler) hasPARClientAuthentication(r *http.Request) bool {
+	if _, _, ok := r.BasicAuth(); ok {
+		return true
+	}
+	if r.PostForm.Get("client_secret") != "" {
+		return true
+	}
+	if r.PostForm.Get("client_assertion") != "" {
+		return true
+	}
+	auth := r.Header.Get("Authorization")
+	if auth != "" && !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		// private_key_jwt / client_secret_jwt via assertion usually in body;
+		// non-Bearer Authorization is treated as client auth attempt.
+		return true
+	}
 	return false
 }
 

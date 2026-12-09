@@ -699,6 +699,10 @@ func initializeOAuth2Provider() error {
 			Signer:                     jwtSigner,
 		},
 		compose.OAuth2AuthorizeExplicitFactory,
+		// OpenID Connect (must follow authorize-code / device factories)
+		compose.OpenIDConnectExplicitFactory,
+		compose.OpenIDConnectRefreshFactory,
+		compose.OpenIDConnectDeviceFactory,
 		compose.OAuth2ClientCredentialsGrantFactory,
 		compose.OAuth2RefreshTokenGrantFactory,
 		// OAuth2ResourceOwnerPasswordCredentialsFactory is deprecated but required for existing tests

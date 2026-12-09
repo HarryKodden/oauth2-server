@@ -159,6 +159,16 @@ func getDPoPJKTFromSession(session fosite.Session) string {
 	}
 	switch s := session.(type) {
 	case *openid.DefaultSession:
+		if s.Headers != nil && s.Headers.Extra != nil {
+			if jkt, ok := s.Headers.Extra["dpop_jkt"].(string); ok {
+				return jkt
+			}
+			if cnf, ok := s.Headers.Extra["cnf"].(map[string]interface{}); ok {
+				if jkt, ok := cnf["jkt"].(string); ok {
+					return jkt
+				}
+			}
+		}
 		if s.Claims != nil && s.Claims.Extra != nil {
 			if jkt, ok := s.Claims.Extra["dpop_jkt"].(string); ok {
 				return jkt

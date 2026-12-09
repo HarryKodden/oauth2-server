@@ -303,11 +303,37 @@ type ConfigClient = ClientConfig
 
 // UserConfig represents a user configuration from YAML
 type UserConfig struct {
-	ID       string `yaml:"id"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
-	Email    string `yaml:"email"`
-	Name     string `yaml:"name"`
+	ID           string   `yaml:"id"`
+	Username     string   `yaml:"username"`
+	Password     string   `yaml:"password"`
+	Email        string   `yaml:"email"`
+	Name         string   `yaml:"name"`
+	Entitlements []string `yaml:"entitlements,omitempty"`
+
+	// Optional OpenID Connect Core §5.1 standard claims. Empty fields are
+	// filled with sensible defaults when UserInfo is built for the matching scope.
+	GivenName            string `yaml:"given_name,omitempty"`
+	FamilyName           string `yaml:"family_name,omitempty"`
+	MiddleName           string `yaml:"middle_name,omitempty"`
+	Nickname             string `yaml:"nickname,omitempty"`
+	PreferredUsername    string `yaml:"preferred_username,omitempty"`
+	Profile              string `yaml:"profile,omitempty"`
+	Picture              string `yaml:"picture,omitempty"`
+	Website              string `yaml:"website,omitempty"`
+	Gender               string `yaml:"gender,omitempty"`
+	Birthdate            string `yaml:"birthdate,omitempty"`
+	Zoneinfo             string `yaml:"zoneinfo,omitempty"`
+	Locale               string `yaml:"locale,omitempty"`
+	UpdatedAt            *int64 `yaml:"updated_at,omitempty"`
+	EmailVerified        *bool  `yaml:"email_verified,omitempty"`
+	PhoneNumber          string `yaml:"phone_number,omitempty"`
+	PhoneNumberVerified  *bool  `yaml:"phone_number_verified,omitempty"`
+	AddressFormatted     string `yaml:"address_formatted,omitempty"`
+	AddressStreetAddress string `yaml:"address_street_address,omitempty"`
+	AddressLocality      string `yaml:"address_locality,omitempty"`
+	AddressRegion        string `yaml:"address_region,omitempty"`
+	AddressPostalCode    string `yaml:"address_postal_code,omitempty"`
+	AddressCountry       string `yaml:"address_country,omitempty"`
 }
 
 // UpstreamProviderConfig represents configuration for an upstream OAuth2 provider

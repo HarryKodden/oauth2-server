@@ -255,31 +255,15 @@ func (h *TokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Request
 
 	// For authorization_code flow, grant scopes that were retrieved from the auth code session
 	if grantType == "authorization_code" {
-		if accessRequest.GetSession() != nil {
-			if ds, ok := accessRequest.GetSession().(*openid.DefaultSession); ok {
-				if ds.Claims != nil && ds.Claims.Extra != nil {
-					if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]interface{}); ok {
-						var scopeStrings []string
-						for _, scope := range grantedScopes {
-							if scopeStr, ok := scope.(string); ok {
-								accessRequest.GrantScope(scopeStr)
-								scopeStrings = append(scopeStrings, scopeStr)
-							}
-						}
-						h.Log.Debugf("✅ Granted scopes for authorization_code from session: %v", scopeStrings)
-
-						// Store granted scopes in the session for persistence (only for OIDC sessions)
-						if oidcSession != nil {
-							if oidcSession.Claims == nil {
-								oidcSession.Claims = &jwt.IDTokenClaims{}
-							}
-							if oidcSession.Claims.Extra == nil {
-								oidcSession.Claims.Extra = make(map[string]interface{})
-							}
-							oidcSession.Claims.Extra["granted_scopes"] = scopeStrings
-							h.Log.Debugf("✅ Stored granted scopes in session: %v", scopeStrings)
-						}
-					}
+		if ds, ok := accessRequest.GetSession().(*openid.DefaultSession); ok {
+			if scopeStrings := sessionGrantedScopes(ds); len(scopeStrings) > 0 {
+				for _, scopeStr := range scopeStrings {
+					accessRequest.GrantScope(scopeStr)
+				}
+				h.Log.Debugf("✅ Granted scopes for authorization_code from session: %v", scopeStrings)
+				if oidcSession != nil {
+					setSessionGrantedScopes(oidcSession, scopeStrings)
+					h.Log.Debugf("✅ Stored granted scopes in session: %v", scopeStrings)
 				}
 			}
 		}
@@ -303,32 +287,15 @@ func (h *TokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Request
 				// Get granted scopes from the session's Extra field
 				reqSession := requester.GetSession()
 				if defaultSession, ok := reqSession.(*openid.DefaultSession); ok {
-					if defaultSession.Claims != nil && defaultSession.Claims.Extra != nil {
-						if scopes, ok := defaultSession.Claims.Extra["granted_scopes"].([]interface{}); ok {
-							grantedScopes := make([]string, len(scopes))
-							for i, s := range scopes {
-								if str, ok := s.(string); ok {
-									grantedScopes[i] = str
-								}
-							}
-							h.Log.Debugf("🔍 Retrieved granted scopes from auth code session: %v", grantedScopes)
-							// Grant the scopes to the access request
-							for _, scope := range grantedScopes {
-								accessRequest.GrantScope(scope)
-							}
-							h.Log.Debugf("✅ Granted scopes for authorization_code: %v", grantedScopes)
-
-							// Store granted scopes in the session for persistence
-							if oidcSession != nil {
-								if oidcSession.Claims == nil {
-									oidcSession.Claims = &jwt.IDTokenClaims{}
-								}
-								if oidcSession.Claims.Extra == nil {
-									oidcSession.Claims.Extra = make(map[string]interface{})
-								}
-								oidcSession.Claims.Extra["granted_scopes"] = grantedScopes
-								h.Log.Debugf("✅ Stored granted scopes in session: %v", grantedScopes)
-							}
+					if grantedScopes := sessionGrantedScopes(defaultSession); len(grantedScopes) > 0 {
+						h.Log.Debugf("🔍 Retrieved granted scopes from auth code session: %v", grantedScopes)
+						for _, scope := range grantedScopes {
+							accessRequest.GrantScope(scope)
+						}
+						h.Log.Debugf("✅ Granted scopes for authorization_code: %v", grantedScopes)
+						if oidcSession != nil {
+							setSessionGrantedScopes(oidcSession, grantedScopes)
+							h.Log.Debugf("✅ Stored granted scopes in session: %v", grantedScopes)
 						}
 					}
 				}
@@ -402,13 +369,7 @@ func (h *TokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Request
 
 		// Store granted scopes in the session for persistence
 		if oidcSession != nil {
-			if oidcSession.Claims == nil {
-				oidcSession.Claims = &jwt.IDTokenClaims{}
-			}
-			if oidcSession.Claims.Extra == nil {
-				oidcSession.Claims.Extra = make(map[string]interface{})
-			}
-			oidcSession.Claims.Extra["granted_scopes"] = grantedScopes
+			setSessionGrantedScopes(oidcSession, grantedScopes)
 			h.Log.Debugf("✅ Stored granted scopes in session for client_credentials: %v", grantedScopes)
 		}
 	}
@@ -427,6 +388,12 @@ func (h *TokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Request
 		}
 		h.OAuth2Provider.WriteAccessError(ctx, w, accessRequest, dpopErr)
 		return
+	}
+
+	// Strip server-only session fields before minting the ID token (OIDCC warns on
+	// non-requested claims like "rat" / "granted_scopes" in the id_token).
+	if ds, ok := accessRequest.GetSession().(*openid.DefaultSession); ok {
+		stripIDTokenInternalClaims(ds, accessRequest.GetRequestForm())
 	}
 
 	// Let fosite create the access response

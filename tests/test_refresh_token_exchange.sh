@@ -270,24 +270,25 @@ test_userinfo() {
     local userinfo_response=$(curl -s -X GET "$BASE_URL/userinfo" \
         -H "Authorization: Bearer $access_token")
 
-    # Check if UserInfo worked
-    if echo "$userinfo_response" | jq -e '.username' >/dev/null 2>&1; then
-        echo "✅ UserInfo endpoint working" >&2
-        local username=$(echo "$userinfo_response" | jq -r '.username')
-        local email=$(echo "$userinfo_response" | jq -r '.email')
-        echo "   Username: $username, Email: $email" >&2
-        
-        # Verify username matches TEST_USERNAME
-        if [ "$username" != "$TEST_USERNAME" ]; then
-            echo "❌ UserInfo username mismatch: expected '$TEST_USERNAME', got '$username'" >&2
-            return 1
-        fi
-        echo "✅ UserInfo username verified: $username" >&2
-        return 0
-    else
+    # OIDC Core UserInfo: require sub; profile scope yields preferred_username
+    if ! echo "$userinfo_response" | jq -e '.sub' >/dev/null 2>&1; then
         echo "❌ UserInfo failed: $userinfo_response" >&2
         return 1
     fi
+    echo "✅ UserInfo endpoint working" >&2
+    local preferred=$(echo "$userinfo_response" | jq -r '.preferred_username // empty')
+    local email=$(echo "$userinfo_response" | jq -r '.email // empty')
+    echo "   sub=$(echo "$userinfo_response" | jq -r '.sub'), preferred_username=$preferred, email=$email" >&2
+    if [ -z "$preferred" ]; then
+        echo "❌ UserInfo missing preferred_username (profile scope expected)" >&2
+        return 1
+    fi
+    if [ "$preferred" != "$TEST_USERNAME" ]; then
+        echo "❌ UserInfo preferred_username mismatch: expected '$TEST_USERNAME', got '$preferred'" >&2
+        return 1
+    fi
+    echo "✅ UserInfo preferred_username verified: $preferred" >&2
+    return 0
 }
 
 # Step 1: Register client with refresh token and token exchange support

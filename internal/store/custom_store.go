@@ -211,6 +211,34 @@ func (s *CustomStorage) Authenticate(ctx context.Context, name string, secret st
 	return "", fosite.ErrInvalidGrant
 }
 
+// OpenID Connect authorize-code ↔ session storage (required for id_token issuance).
+func (s *CustomStorage) CreateOpenIDConnectSession(ctx context.Context, authorizeCode string, requester fosite.Requester) error {
+	if store, ok := s.Storage.(interface {
+		CreateOpenIDConnectSession(ctx context.Context, authorizeCode string, requester fosite.Requester) error
+	}); ok {
+		return store.CreateOpenIDConnectSession(ctx, authorizeCode, requester)
+	}
+	return fmt.Errorf("underlying storage does not support OpenID Connect sessions")
+}
+
+func (s *CustomStorage) GetOpenIDConnectSession(ctx context.Context, authorizeCode string, requester fosite.Requester) (fosite.Requester, error) {
+	if store, ok := s.Storage.(interface {
+		GetOpenIDConnectSession(ctx context.Context, authorizeCode string, requester fosite.Requester) (fosite.Requester, error)
+	}); ok {
+		return store.GetOpenIDConnectSession(ctx, authorizeCode, requester)
+	}
+	return nil, fosite.ErrNotFound
+}
+
+func (s *CustomStorage) DeleteOpenIDConnectSession(ctx context.Context, authorizeCode string) error {
+	if store, ok := s.Storage.(interface {
+		DeleteOpenIDConnectSession(ctx context.Context, authorizeCode string) error
+	}); ok {
+		return store.DeleteOpenIDConnectSession(ctx, authorizeCode)
+	}
+	return nil
+}
+
 func (s *CustomStorage) GetAccessTokenSession(ctx context.Context, signature string, session fosite.Session) (fosite.Requester, error) {
 	return s.Storage.(interface {
 		GetAccessTokenSession(ctx context.Context, signature string, session fosite.Session) (fosite.Requester, error)

@@ -189,10 +189,11 @@ print_status "Step 4: Testing initial access token with UserInfo endpoint..."
 
 USERINFO_RESPONSE=$(curl -s -H "Authorization: Bearer $ACCESS_TOKEN" "${SERVER_URL}/userinfo")
 
-if [ $? -eq 0 ] && echo "$USERINFO_RESPONSE" | jq -e '.username' >/dev/null 2>&1; then
+if [ $? -eq 0 ] && echo "$USERINFO_RESPONSE" | jq -e '.sub' >/dev/null 2>&1; then
     print_success "UserInfo endpoint accessible with initial access token"
-    USERNAME=$(echo "$USERINFO_RESPONSE" | jq -r '.username')
-    print_status "UserInfo response contains username: $USERNAME"
+    USERINFO_SUB=$(echo "$USERINFO_RESPONSE" | jq -r '.sub')
+    USERINFO_PREFERRED=$(echo "$USERINFO_RESPONSE" | jq -r '.preferred_username // empty')
+    print_status "UserInfo sub=$USERINFO_SUB preferred_username=$USERINFO_PREFERRED"
 else
     print_warning "UserInfo endpoint test failed with initial token, but continuing..."
     print_status "UserInfo response: $USERINFO_RESPONSE"
@@ -243,14 +244,15 @@ print_status "Step 7: Testing new access token with UserInfo endpoint..."
 
 NEW_USERINFO_RESPONSE=$(curl -s -H "Authorization: Bearer $NEW_ACCESS_TOKEN" "${SERVER_URL}/userinfo")
 
-if [ $? -eq 0 ] && echo "$NEW_USERINFO_RESPONSE" | jq -e '.username' >/dev/null 2>&1; then
+if [ $? -eq 0 ] && echo "$NEW_USERINFO_RESPONSE" | jq -e '.sub' >/dev/null 2>&1; then
     print_success "UserInfo endpoint accessible with refreshed access token"
-    NEW_USERNAME=$(echo "$NEW_USERINFO_RESPONSE" | jq -r '.username')
-    print_status "Refreshed UserInfo response contains username: $NEW_USERNAME"
+    NEW_USERINFO_SUB=$(echo "$NEW_USERINFO_RESPONSE" | jq -r '.sub')
+    NEW_USERINFO_PREFERRED=$(echo "$NEW_USERINFO_RESPONSE" | jq -r '.preferred_username // empty')
+    print_status "Refreshed UserInfo sub=$NEW_USERINFO_SUB preferred_username=$NEW_USERINFO_PREFERRED"
 
-    # Verify it's the same user
-    if [ "$USERNAME" = "$NEW_USERNAME" ]; then
-        print_success "User identity preserved across token refresh"
+    # Verify it's the same user (OIDC sub must be stable)
+    if [ -n "$USERINFO_SUB" ] && [ "$USERINFO_SUB" = "$NEW_USERINFO_SUB" ]; then
+        print_success "User identity (sub) preserved across token refresh"
     else
         print_warning "User identity changed during refresh (this might be expected behavior)"
     fi
@@ -265,7 +267,7 @@ print_status "Step 8: Verifying old access token behavior after refresh..."
 
 OLD_USERINFO_RESPONSE=$(curl -s -H "Authorization: Bearer $ACCESS_TOKEN" "${SERVER_URL}/userinfo")
 
-if [ $? -eq 0 ] && echo "$OLD_USERINFO_RESPONSE" | jq -e '.username' >/dev/null 2>&1; then
+if [ $? -eq 0 ] && echo "$OLD_USERINFO_RESPONSE" | jq -e '.sub' >/dev/null 2>&1; then
     print_status "Old access token still valid after refresh (implementation dependent)"
 else
     print_status "Old access token no longer valid after refresh (this is normal)"

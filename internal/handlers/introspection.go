@@ -397,12 +397,51 @@ func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// This AS is the issuer for locally minted / proxy tokens.
 	h.forceLocalIssuer(response)
 
+	// Attach configured user entitlements (AARC-G069) when present.
+	if active, ok := response["active"].(bool); ok && active {
+		h.attachUserEntitlements(response, ir)
+	}
+
 	h.Log.Debugf("Response response: %v", response)
 
 	// Write the modified response
 	w.Header().Set("Content-Type", "application/json;charset=UTF-8")
 	w.WriteHeader(capture.statusCode)
 	json.NewEncoder(w).Encode(response)
+}
+
+// attachUserEntitlements copies UserConfig.Entitlements onto an active introspection response.
+func (h *IntrospectionHandler) attachUserEntitlements(response map[string]interface{}, ir fosite.IntrospectionResponder) {
+	if h.Config == nil || len(h.Config.Users) == 0 {
+		return
+	}
+	if _, has := response["entitlements"]; has {
+		return
+	}
+	candidates := make([]string, 0, 3)
+	if sub, ok := response["sub"].(string); ok && sub != "" {
+		candidates = append(candidates, sub)
+	}
+	if username, ok := response["username"].(string); ok && username != "" {
+		candidates = append(candidates, username)
+	}
+	if resp, ok := ir.(*fosite.IntrospectionResponse); ok && resp.AccessRequester != nil {
+		if session := resp.AccessRequester.GetSession(); session != nil {
+			if sub := session.GetSubject(); sub != "" {
+				candidates = append(candidates, sub)
+			}
+		}
+	}
+	for _, key := range candidates {
+		if user, found := h.Config.GetUserByID(key); found && len(user.Entitlements) > 0 {
+			response["entitlements"] = append([]string(nil), user.Entitlements...)
+			return
+		}
+		if user, found := h.Config.GetUserByUsername(key); found && len(user.Entitlements) > 0 {
+			response["entitlements"] = append([]string(nil), user.Entitlements...)
+			return
+		}
+	}
 }
 
 // handlePrivilegedIntrospectionWithAttestation performs introspection using the privileged client

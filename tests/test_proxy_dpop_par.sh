@@ -76,7 +76,9 @@ echo "✅ Client registered: $CLIENT_ID"
 par_then_code() {
   local state="dpop-par-state-$(date +%s)-$RANDOM"
   local par_resp
+  # RFC 9126: PAR requires client authentication (Basic matches token_endpoint_auth_method).
   par_resp=$(curl -s -X POST "$OAUTH2_SERVER_URL/authorize" \
+    -u "${CLIENT_ID}:${CLIENT_SECRET}" \
     -H "Content-Type: application/x-www-form-urlencoded" \
     --data-urlencode "client_id=${CLIENT_ID}" \
     --data-urlencode "response_type=code" \

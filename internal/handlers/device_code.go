@@ -603,24 +603,30 @@ func (h *DeviceCodeHandler) completeDeviceAuthorization(ctx context.Context, use
 	h.Logger.Infof("🔍 Original device auth scopes: %v", deviceAuth.GetRequestedScopes())
 	h.Logger.Infof("🔍 Original device auth audiences: %v", deviceAuth.GetRequestedAudience())
 
+	// OIDC "sub" must be the stable user ID (same value UserInfo returns).
+	subject := user.ID
+	if subject == "" {
+		subject = user.Username
+	}
+
 	// Create a session with user information and preserve original scopes
 	// Use openid.DefaultSession for OpenID Connect support (ID tokens)
 	session := &openid.DefaultSession{
 		Username: user.Username,
-		Subject:  user.Username,
+		Subject:  subject,
 	}
 
 	// IMPORTANT: Properly initialize Claims to avoid "subject is empty" error
 	// The Claims field must be initialized for OpenID Connect ID token generation
 	if session.Claims == nil {
 		session.Claims = &jwt.IDTokenClaims{
-			Subject: user.Username,
+			Subject: subject,
 			Extra:   make(map[string]interface{}),
 		}
 	}
 
 	// Set the subject and additional claims
-	session.Claims.Subject = user.Username
+	session.Claims.Subject = subject
 	if session.Claims.Extra == nil {
 		session.Claims.Extra = make(map[string]interface{})
 	}
@@ -628,7 +634,7 @@ func (h *DeviceCodeHandler) completeDeviceAuthorization(ctx context.Context, use
 	session.Claims.Extra["email"] = user.Email
 	session.Claims.Extra["username"] = user.Username
 
-	h.Logger.Infof("🔍 Created session for user: %s", user.Username)
+	h.Logger.Infof("🔍 Created session for user: %s (id=%s)", user.Username, subject)
 
 	// IMPORTANT: Set the granted scopes to match the requested scopes
 	// This ensures refresh tokens are issued when offline_access is requested
