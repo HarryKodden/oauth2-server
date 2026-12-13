@@ -47,99 +47,99 @@ func NewClientAuthStrategy(
 // AuthenticateClient implements the fosite.ClientAuthenticationStrategy interface
 // It handles attestation authentication and standard OAuth2 client authentication methods
 func (s *ClientAuthStrategy) AuthenticateClient(ctx context.Context, r *http.Request, form url.Values) (fosite.Client, error) {
-	// Handle proxy token creation
-	if ctx.Value(proxyTokenContextKey) != nil {
-		clientID := form.Get("client_id")
-		if clientID != "" {
-			client, err := s.Storage.GetClient(ctx, clientID)
-			if err != nil {
-				return nil, fosite.ErrInvalidClient.WithHint("Unknown client")
-			}
-			// For public clients, wrap to make them appear confidential
-			if client.IsPublic() {
-				wrappedClient := &PublicClientWrapper{
-					Client: client,
-				}
-				return wrappedClient, nil
-			}
-			return client, nil
-		}
+	if client, handled, err := s.tryProxyFormClient(ctx, form); handled {
+		return client, err
 	}
 
 	clientID := form.Get("client_id")
-
-	// Check if this is a proxy token creation request - skip authentication in that case
-	if ctx.Value(proxyTokenContextKey) != nil {
-		if clientID != "" {
-			client, err := s.Storage.GetClient(ctx, clientID)
-			if err != nil {
-				return nil, fosite.ErrInvalidClient.WithHint("Unknown client")
-			}
-			// Ensure client_credentials is in grant types for proxy token creation
-			grantTypes := client.GetGrantTypes()
-			hasClientCredentials := false
-			for _, gt := range grantTypes {
-				if gt == "client_credentials" {
-					hasClientCredentials = true
-					break
-				}
-			}
-			if !hasClientCredentials {
-				// Create a wrapper client with client_credentials added
-				grantWrappedClient := &GrantTypeWrapper{
-					Client:          client,
-					ExtraGrantTypes: []string{"client_credentials"},
-				}
-				// For public clients, also make them appear confidential for proxy tokens
-				if client.IsPublic() {
-					wrappedClient := &PublicClientWrapper{
-						Client: grantWrappedClient,
-					}
-					return wrappedClient, nil
-				}
-				return grantWrappedClient, nil
-			}
-			// For public clients, wrap to make them appear confidential
-			if client.IsPublic() {
-				wrappedClient := &PublicClientWrapper{
-					Client: client,
-				}
-				return wrappedClient, nil
-			}
-			return client, nil
-		}
+	if client, handled, err := s.tryProxyGrantClient(ctx, clientID); handled {
+		return client, err
 	}
-
-	// Check if this is a proxy token creation request - return the client from context if available
-	if client := ctx.Value(fositeClientKey("client")); client != nil {
-		if fositeClient, ok := client.(fosite.Client); ok {
-			// For proxy tokens, wrap public clients to make them appear confidential
-			if ctx.Value(proxyTokenContextKey) != nil && fositeClient.IsPublic() {
-				wrappedClient := &PublicClientWrapper{
-					Client: fositeClient,
-				}
-				return wrappedClient, nil
-			}
-			return fositeClient, nil
-		}
+	if client, ok := clientFromRequestContext(ctx); ok {
+		return wrapPublicForProxy(ctx, client), nil
 	}
-
-	// First, try attestation authentication if client ID is provided
-	if clientID != "" && s.AttestationManager != nil && s.AttestationManager.IsAttestationEnabled(clientID) {
-		authMethod := s.determineAuthMethod(form)
-		if authMethod != "" {
-			client, err := s.authenticateWithAttestation(ctx, form, authMethod)
-			if err != nil {
-				return nil, err
-			}
-			if client != nil {
-				return client, nil
-			}
-		}
+	if client, err := s.tryAttestationAuth(ctx, form, clientID); client != nil || err != nil {
+		return client, err
 	}
-
-	// Fall back to standard OAuth2 client authentication methods
 	return s.authenticateStandard(ctx, r, form)
+}
+
+func (s *ClientAuthStrategy) tryProxyFormClient(ctx context.Context, form url.Values) (fosite.Client, bool, error) {
+	if ctx.Value(proxyTokenContextKey) == nil {
+		return nil, false, nil
+	}
+	clientID := form.Get("client_id")
+	if clientID == "" {
+		return nil, false, nil
+	}
+	client, err := s.Storage.GetClient(ctx, clientID)
+	if err != nil {
+		return nil, true, fosite.ErrInvalidClient.WithHint("Unknown client")
+	}
+	if client.IsPublic() {
+		return &PublicClientWrapper{Client: client}, true, nil
+	}
+	return client, true, nil
+}
+
+func (s *ClientAuthStrategy) tryProxyGrantClient(ctx context.Context, clientID string) (fosite.Client, bool, error) {
+	if ctx.Value(proxyTokenContextKey) == nil || clientID == "" {
+		return nil, false, nil
+	}
+	client, err := s.Storage.GetClient(ctx, clientID)
+	if err != nil {
+		return nil, true, fosite.ErrInvalidClient.WithHint("Unknown client")
+	}
+	if !hasClientCredentialsGrant(client) {
+		grantWrappedClient := &GrantTypeWrapper{
+			Client:          client,
+			ExtraGrantTypes: []string{"client_credentials"},
+		}
+		if client.IsPublic() {
+			return &PublicClientWrapper{Client: grantWrappedClient}, true, nil
+		}
+		return grantWrappedClient, true, nil
+	}
+	if client.IsPublic() {
+		return &PublicClientWrapper{Client: client}, true, nil
+	}
+	return client, true, nil
+}
+
+func hasClientCredentialsGrant(client fosite.Client) bool {
+	for _, gt := range client.GetGrantTypes() {
+		if gt == "client_credentials" {
+			return true
+		}
+	}
+	return false
+}
+
+func clientFromRequestContext(ctx context.Context) (fosite.Client, bool) {
+	client := ctx.Value(fositeClientKey("client"))
+	if client == nil {
+		return nil, false
+	}
+	fositeClient, ok := client.(fosite.Client)
+	return fositeClient, ok
+}
+
+func wrapPublicForProxy(ctx context.Context, client fosite.Client) fosite.Client {
+	if ctx.Value(proxyTokenContextKey) != nil && client.IsPublic() {
+		return &PublicClientWrapper{Client: client}
+	}
+	return client
+}
+
+func (s *ClientAuthStrategy) tryAttestationAuth(ctx context.Context, form url.Values, clientID string) (fosite.Client, error) {
+	if clientID == "" || s.AttestationManager == nil || !s.AttestationManager.IsAttestationEnabled(clientID) {
+		return nil, nil
+	}
+	authMethod := s.determineAuthMethod(form)
+	if authMethod == "" {
+		return nil, nil
+	}
+	return s.authenticateWithAttestation(ctx, form, authMethod)
 }
 
 // GrantTypeWrapper wraps a fosite client to add extra grant types
@@ -276,107 +276,112 @@ func attestationAudienceAccepted(got, accepted []string) bool {
 func (s *ClientAuthStrategy) authenticateStandard(ctx context.Context, r *http.Request, form url.Values) (fosite.Client, error) {
 	clientID := form.Get("client_id")
 
-	// Method 1: HTTP Basic Authentication
-	if auth := r.Header.Get("Authorization"); auth != "" {
-		if strings.HasPrefix(auth, "Basic ") {
-			if decoded, err := base64.StdEncoding.DecodeString(auth[6:]); err == nil {
-				if parts := strings.SplitN(string(decoded), ":", 2); len(parts) == 2 {
-					reqClientID, clientSecret := parts[0], parts[1]
-
-					// If client_id was provided in form, it must match the one in Basic auth
-					if clientID != "" && clientID != reqClientID {
-						return nil, fosite.ErrInvalidClient.WithHint("Client ID mismatch between form and authorization header")
-					}
-
-					clientID = reqClientID
-
-					client, err := s.Storage.GetClient(ctx, clientID)
-					if err != nil {
-						return nil, fosite.ErrInvalidClient.WithHint("Unknown client")
-					}
-
-					// Verify client secret using proper bcrypt validation
-					if !utils.ValidateSecret(clientSecret, client.GetHashedSecret()) {
-						return nil, fosite.ErrInvalidClient.WithHint("Invalid client credentials")
-					}
-
-					return client, nil
-				}
-			}
-		}
+	if client, handled, err := s.authenticateBasic(ctx, r, clientID); handled {
+		return client, err
 	}
-
-	// Method 2: client_secret_post
-	if clientID != "" {
-		clientSecret := form.Get("client_secret")
-		if clientSecret != "" {
-			client, err := s.Storage.GetClient(ctx, clientID)
-			if err != nil {
-				return nil, fosite.ErrInvalidClient.WithHint("Unknown client")
-			}
-
-			// Verify client secret using proper bcrypt validation
-			if !utils.ValidateSecret(clientSecret, client.GetHashedSecret()) {
-				return nil, fosite.ErrInvalidClient.WithHint("Invalid client credentials")
-			}
-
-			return client, nil
-		}
+	if client, handled, err := s.authenticateClientSecretPost(ctx, clientID, form.Get("client_secret")); handled {
+		return client, err
 	}
+	if client, handled, err := s.authenticateJWTAssertion(ctx, form, clientID); handled {
+		return client, err
+	}
+	if client, handled, err := s.authenticatePublicClient(ctx, clientID); handled {
+		return client, err
+	}
+	return nil, fosite.ErrInvalidClient.WithHint("Client authentication failed")
+}
 
-	// Method 3: RFC 7523 private_key_jwt / client_secret_jwt
+func (s *ClientAuthStrategy) authenticateBasic(ctx context.Context, r *http.Request, formClientID string) (fosite.Client, bool, error) {
+	auth := r.Header.Get("Authorization")
+	if auth == "" || !strings.HasPrefix(auth, "Basic ") {
+		return nil, false, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(auth[6:])
+	if err != nil {
+		return nil, false, nil
+	}
+	parts := strings.SplitN(string(decoded), ":", 2)
+	if len(parts) != 2 {
+		return nil, false, nil
+	}
+	reqClientID, clientSecret := parts[0], parts[1]
+	if formClientID != "" && formClientID != reqClientID {
+		return nil, true, fosite.ErrInvalidClient.WithHint("Client ID mismatch between form and authorization header")
+	}
+	return s.verifyClientSecret(ctx, reqClientID, clientSecret)
+}
+
+func (s *ClientAuthStrategy) authenticateClientSecretPost(ctx context.Context, clientID, clientSecret string) (fosite.Client, bool, error) {
+	if clientID == "" || clientSecret == "" {
+		return nil, false, nil
+	}
+	return s.verifyClientSecret(ctx, clientID, clientSecret)
+}
+
+func (s *ClientAuthStrategy) verifyClientSecret(ctx context.Context, clientID, clientSecret string) (fosite.Client, bool, error) {
+	client, err := s.Storage.GetClient(ctx, clientID)
+	if err != nil {
+		return nil, true, fosite.ErrInvalidClient.WithHint("Unknown client")
+	}
+	if !utils.ValidateSecret(clientSecret, client.GetHashedSecret()) {
+		return nil, true, fosite.ErrInvalidClient.WithHint("Invalid client credentials")
+	}
+	return client, true, nil
+}
+
+func (s *ClientAuthStrategy) authenticateJWTAssertion(ctx context.Context, form url.Values, clientID string) (fosite.Client, bool, error) {
 	clientAssertionType := form.Get("client_assertion_type")
 	clientAssertion := form.Get("client_assertion")
-	if clientAssertionType == clientAssertionJWTBearerType && clientAssertion != "" {
-		if s.AssertionVerifier == nil {
-			return nil, fosite.ErrServerError.WithHint("JWT client assertion authentication is not configured")
-		}
-		return s.AssertionVerifier.Authenticate(ctx, clientAssertionType, clientAssertion, clientID)
+	if clientAssertionType != clientAssertionJWTBearerType || clientAssertion == "" {
+		return nil, false, nil
 	}
-
-	// Method 4: Public client (no authentication required)
-	if clientID != "" {
-		client, err := s.Storage.GetClient(ctx, clientID)
-		if err != nil {
-			return nil, fosite.ErrInvalidClient.WithHint("Unknown client")
-		}
-
-		// Check if client is public (no secret required)
-		if client.IsPublic() || len(client.GetHashedSecret()) == 0 {
-			return client, nil
-		}
+	if s.AssertionVerifier == nil {
+		return nil, true, fosite.ErrServerError.WithHint("JWT client assertion authentication is not configured")
 	}
+	client, err := s.AssertionVerifier.Authenticate(ctx, clientAssertionType, clientAssertion, clientID)
+	return client, true, err
+}
 
-	return nil, fosite.ErrInvalidClient.WithHint("Client authentication failed")
+func (s *ClientAuthStrategy) authenticatePublicClient(ctx context.Context, clientID string) (fosite.Client, bool, error) {
+	if clientID == "" {
+		return nil, false, nil
+	}
+	client, err := s.Storage.GetClient(ctx, clientID)
+	if err != nil {
+		return nil, true, fosite.ErrInvalidClient.WithHint("Unknown client")
+	}
+	if client.IsPublic() || len(client.GetHashedSecret()) == 0 {
+		return client, true, nil
+	}
+	return nil, false, nil
 }
 
 // determineAuthMethod determines the attestation authentication method from the form
 func (s *ClientAuthStrategy) determineAuthMethod(form url.Values) string {
-	clientID := form.Get("client_id")
+	if form.Get("client_assertion_type") != clientAssertionJWTBearerType {
+		return ""
+	}
+	if s.supportsJWTAttestation(form.Get("client_id")) {
+		return "attest_jwt_client_auth"
+	}
+	if strings.Contains(form.Get("client_assertion"), "att_") {
+		return "attest_jwt_client_auth"
+	}
+	return ""
+}
 
-	// Check for JWT attestation
-	clientAssertionType := form.Get("client_assertion_type")
-	if clientAssertionType == clientAssertionJWTBearerType {
-		clientAssertion := form.Get("client_assertion")
-
-		// Check if the client is configured for attestation-based authentication
-		if s.AttestationManager != nil && s.AttestationManager.IsAttestationEnabled(clientID) {
-			supportedMethods, err := s.AttestationManager.GetSupportedMethods(clientID)
-			if err == nil {
-				// Check if attest_jwt_client_auth is supported
-				for _, method := range supportedMethods {
-					if method == "attest_jwt_client_auth" {
-						return "attest_jwt_client_auth"
-					}
-				}
-			}
-		}
-
-		// Also check if JWT contains attestation-specific claims
-		if strings.Contains(clientAssertion, "att_") {
-			return "attest_jwt_client_auth"
+func (s *ClientAuthStrategy) supportsJWTAttestation(clientID string) bool {
+	if s.AttestationManager == nil || !s.AttestationManager.IsAttestationEnabled(clientID) {
+		return false
+	}
+	supportedMethods, err := s.AttestationManager.GetSupportedMethods(clientID)
+	if err != nil {
+		return false
+	}
+	for _, method := range supportedMethods {
+		if method == "attest_jwt_client_auth" {
+			return true
 		}
 	}
-
-	return ""
+	return false
 }

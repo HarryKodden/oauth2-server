@@ -97,7 +97,7 @@ var idTokenInternalExtraKeys = []string{
 // RequestedAt ("rat") is cleared only when fosite will not re-check prompt/max_age
 // at ID-token mint time. Clearing it unconditionally breaks prompt=none / max_age
 // (AuthTime appears after a zero RequestedAt).
-func stripIDTokenInternalClaims(session *openid.DefaultSession, requestForm interface{ Get(string) string }) {
+func StripIDTokenInternalClaims(session *openid.DefaultSession, requestForm interface{ Get(string) string }) {
 	if session == nil || session.Claims == nil {
 		return
 	}
@@ -120,7 +120,7 @@ func stripIDTokenInternalClaims(session *openid.DefaultSession, requestForm inte
 	_ = requestForm
 }
 
-func sessionGrantedScopes(session *openid.DefaultSession) []string {
+func SessionGrantedScopes(session *openid.DefaultSession) []string {
 	if session == nil {
 		return nil
 	}
@@ -137,7 +137,7 @@ func sessionGrantedScopes(session *openid.DefaultSession) []string {
 	return nil
 }
 
-func setSessionGrantedScopes(session *openid.DefaultSession, scopes []string) {
+func SetSessionGrantedScopes(session *openid.DefaultSession, scopes []string) {
 	if session == nil {
 		return
 	}

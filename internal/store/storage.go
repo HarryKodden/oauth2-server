@@ -10,8 +10,6 @@ import (
 	"oauth2-server/internal/store/types"
 
 	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/openid"
-	"github.com/ory/fosite/handler/rfc8693"
 )
 
 // Storage is an alias for the Storage interface defined in the types package
@@ -330,73 +328,19 @@ func (r *DeviceRequestWithClientID) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements custom JSON unmarshaling for DeviceRequestWithClientID
 func (r *DeviceRequestWithClientID) UnmarshalJSON(data []byte) error {
-	// First unmarshal into a map
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := unmarshalJSONObject(data)
+	if err != nil {
 		return err
 	}
-
-	// Extract our fields
-	if clientID, ok := raw["_client_id"].(string); ok {
-		r.ClientID = clientID
-		delete(raw, "_client_id")
+	r.ClientID = takeMapString(raw, "_client_id")
+	r.Type = takeMapString(raw, "_type")
+	userCodeState := takeUserCodeState(raw)
+	deleteMapKeyIfPresent(raw, "client")
+	session, err := takeOpenIDSession(raw)
+	if err != nil {
+		return err
 	}
-	if reqType, ok := raw["_type"].(string); ok {
-		r.Type = reqType
-		delete(raw, "_type")
-	}
-
-	// Extract user code state
-	var userCodeState fosite.UserCodeState
-	if ucs, ok := raw["user_code_state"].(float64); ok {
-		userCodeState = fosite.UserCodeState(int16(ucs))
-		delete(raw, "user_code_state")
-	}
-
-	// Handle the client field - extract and unmarshal it separately
-	if clientData, exists := raw["client"]; exists && clientData != nil {
-		delete(raw, "client")
-	}
-
-	// Handle the session field - extract and unmarshal it as the correct concrete type
-	if sessionData, exists := raw["session"]; exists && sessionData != nil {
-		sessionBytes, err := json.Marshal(sessionData)
-		if err != nil {
-			return fmt.Errorf("failed to marshal session data: %w", err)
-		}
-		var session openid.DefaultSession
-		if err := json.Unmarshal(sessionBytes, &session); err != nil {
-			return fmt.Errorf("failed to unmarshal session: %w", err)
-		}
-		delete(raw, "session")
-
-		// Now unmarshal the modified data into the Request
-		modifiedData, err := json.Marshal(raw)
-		if err != nil {
-			return err
-		}
-
-		r.DeviceRequest = &fosite.DeviceRequest{}
-		if err := json.Unmarshal(modifiedData, &r.DeviceRequest.Request); err != nil {
-			return err
-		}
-		r.DeviceRequest.UserCodeState = userCodeState
-		r.DeviceRequest.Request.Session = &session
-	} else {
-		// No session data, just unmarshal the request
-		modifiedData, err := json.Marshal(raw)
-		if err != nil {
-			return err
-		}
-
-		r.DeviceRequest = &fosite.DeviceRequest{}
-		if err := json.Unmarshal(modifiedData, &r.DeviceRequest.Request); err != nil {
-			return err
-		}
-		r.DeviceRequest.UserCodeState = userCodeState
-	}
-
-	return nil
+	return r.unmarshalDeviceRequestBody(raw, userCodeState, session)
 }
 
 // MarshalDeviceRequestWithClientID marshals a fosite.DeviceRequester with client ID stored separately
@@ -694,176 +638,20 @@ func (r *RequestWithClientID) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements custom JSON unmarshaling for RequestWithClientID
 func (r *RequestWithClientID) UnmarshalJSON(data []byte) error {
-	// First unmarshal into a map
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := unmarshalJSONObject(data)
+	if err != nil {
 		return err
 	}
-
-	// Extract our fields
-	if clientID, ok := raw["_client_id"].(string); ok {
-		r.ClientID = clientID
-		delete(raw, "_client_id")
+	r.ClientID = takeMapString(raw, "_client_id")
+	r.Type = takeMapString(raw, "_type")
+	if err := dropJSONClientField(raw); err != nil {
+		return err
 	}
-	if reqType, ok := raw["_type"].(string); ok {
-		r.Type = reqType
-		delete(raw, "_type")
+	session, err := takeStoredSession(raw)
+	if err != nil {
+		return err
 	}
-
-	// Handle the client field - extract and unmarshal it separately
-	if clientData, exists := raw["client"]; exists && clientData != nil {
-		clientBytes, err := json.Marshal(clientData)
-		if err != nil {
-			return fmt.Errorf("failed to marshal client data: %w", err)
-		}
-		var client fosite.DefaultClient
-		if err := json.Unmarshal(clientBytes, &client); err != nil {
-			return fmt.Errorf("failed to unmarshal client: %w", err)
-		}
-		// Don't set client here - it will be set later after lookup
-		delete(raw, "client")
-	}
-
-	// Handle the session field - extract and unmarshal it as the correct concrete type
-	if sessionData, exists := raw["session"]; exists && sessionData != nil {
-		sessionBytes, err := json.Marshal(sessionData)
-		if err != nil {
-			return fmt.Errorf("failed to marshal session data: %w", err)
-		}
-
-		// Try to unmarshal as openid.DefaultSession first (most common)
-		var session openid.DefaultSession
-		if err := json.Unmarshal(sessionBytes, &session); err != nil {
-			// If that fails, try TokenExchangeSession
-			var tokenExchangeSession rfc8693.TokenExchangeSession
-			if err := json.Unmarshal(sessionBytes, &tokenExchangeSession); err != nil {
-				// If that fails, try fosite.DefaultSession
-				var defaultSession fosite.DefaultSession
-				if err := json.Unmarshal(sessionBytes, &defaultSession); err != nil {
-					return fmt.Errorf("failed to unmarshal session as any known type: %w", err)
-				}
-				// Store default session to be set later
-				delete(raw, "session")
-
-				// Now unmarshal the modified data into the appropriate request type
-				modifiedData, err := json.Marshal(raw)
-				if err != nil {
-					return err
-				}
-
-				switch r.Type {
-				case "Request":
-					r.Request = &fosite.Request{}
-					if err := json.Unmarshal(modifiedData, r.Request); err != nil {
-						return err
-					}
-					r.Request.Session = &defaultSession
-				case "AccessRequest":
-					r.AccessRequest = &fosite.AccessRequest{}
-					if err := json.Unmarshal(modifiedData, r.AccessRequest); err != nil {
-						return err
-					}
-					r.AccessRequest.Session = &defaultSession
-				default:
-					// Default to Request
-					r.Request = &fosite.Request{}
-					if err := json.Unmarshal(modifiedData, r.Request); err != nil {
-						return err
-					}
-					r.Request.Session = &defaultSession
-				}
-			} else {
-				// Store token exchange session to be set later
-				delete(raw, "session")
-
-				// Now unmarshal the modified data into the appropriate request type
-				modifiedData, err := json.Marshal(raw)
-				if err != nil {
-					return err
-				}
-
-				switch r.Type {
-				case "Request":
-					r.Request = &fosite.Request{}
-					if err := json.Unmarshal(modifiedData, r.Request); err != nil {
-						return err
-					}
-					r.Request.Session = &tokenExchangeSession
-				case "AccessRequest":
-					r.AccessRequest = &fosite.AccessRequest{}
-					if err := json.Unmarshal(modifiedData, r.AccessRequest); err != nil {
-						return err
-					}
-					r.AccessRequest.Session = &tokenExchangeSession
-				default:
-					// Default to Request
-					r.Request = &fosite.Request{}
-					if err := json.Unmarshal(modifiedData, r.Request); err != nil {
-						return err
-					}
-					r.Request.Session = &tokenExchangeSession
-				}
-			}
-		} else {
-			// Store openid session to be set later
-			delete(raw, "session")
-
-			// Now unmarshal the modified data into the appropriate request type
-			modifiedData, err := json.Marshal(raw)
-			if err != nil {
-				return err
-			}
-
-			switch r.Type {
-			case "Request":
-				r.Request = &fosite.Request{}
-				if err := json.Unmarshal(modifiedData, r.Request); err != nil {
-					return err
-				}
-				r.Request.Session = &session
-			case "AccessRequest":
-				r.AccessRequest = &fosite.AccessRequest{}
-				if err := json.Unmarshal(modifiedData, r.AccessRequest); err != nil {
-					return err
-				}
-				r.AccessRequest.Session = &session
-			default:
-				// Default to Request
-				r.Request = &fosite.Request{}
-				if err := json.Unmarshal(modifiedData, r.Request); err != nil {
-					return err
-				}
-				r.Request.Session = &session
-			}
-		}
-	} else {
-		// No session data, just unmarshal the request
-		modifiedData, err := json.Marshal(raw)
-		if err != nil {
-			return err
-		}
-
-		switch r.Type {
-		case "Request":
-			r.Request = &fosite.Request{}
-			if err := json.Unmarshal(modifiedData, r.Request); err != nil {
-				return err
-			}
-		case "AccessRequest":
-			r.AccessRequest = &fosite.AccessRequest{}
-			if err := json.Unmarshal(modifiedData, r.AccessRequest); err != nil {
-				return err
-			}
-		default:
-			// Default to Request
-			r.Request = &fosite.Request{}
-			if err := json.Unmarshal(modifiedData, r.Request); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return r.unmarshalRequestBody(raw, session)
 }
 
 // MarshalRequestWithClientID marshals a fosite.Requester with client ID stored separately

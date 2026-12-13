@@ -102,35 +102,49 @@ func (h *IntrospectionHandler) buildLocalProxyIntrospectionResponse(mapping map[
 	if is, ok := mapping["issuer_state"]; ok && is != nil && is != "" {
 		response["issuer_state"] = is
 	}
-
-	if upstreamTokens, ok := mapping["upstream_tokens"].(map[string]interface{}); ok {
-		if accessToken, ok := upstreamTokens["access_token"].(string); ok && accessToken != "" {
-			if claims := h.parseJWTClaims(accessToken); claims != nil {
-				// Enrichment only — do not copy protected issuer identity from upstream.
-				if sub, ok := claims["sub"].(string); ok {
-					response["sub"] = sub
-				}
-				if scope, ok := claims["scope"].(string); ok {
-					response["scope"] = scope
-				}
-				if exp, ok := claims["exp"].(float64); ok {
-					response["exp"] = int64(exp)
-				}
-				if iat, ok := claims["iat"].(float64); ok {
-					response["iat"] = int64(iat)
-				}
-				if aud, ok := claims["aud"]; ok {
-					response["aud"] = aud
-				}
-			}
-		}
-		if scope, ok := upstreamTokens["scope"].(string); ok && scope != "" {
-			if _, hasScope := response["scope"]; !hasScope {
-				response["scope"] = scope
-			}
-		}
-	}
+	copyLocalProxyUpstreamTokenFields(response, mapping, h.parseJWTClaims)
 	return response
+}
+
+func copyLocalProxyUpstreamTokenFields(response, mapping map[string]interface{}, parseClaims func(string) map[string]interface{}) {
+	upstreamTokens, ok := mapping["upstream_tokens"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	copyLocalProxyAccessTokenClaims(response, upstreamTokens, parseClaims)
+	scope, ok := upstreamTokens["scope"].(string)
+	if !ok || scope == "" {
+		return
+	}
+	if _, hasScope := response["scope"]; !hasScope {
+		response["scope"] = scope
+	}
+}
+
+func copyLocalProxyAccessTokenClaims(response, upstreamTokens map[string]interface{}, parseClaims func(string) map[string]interface{}) {
+	accessToken, ok := upstreamTokens["access_token"].(string)
+	if !ok || accessToken == "" {
+		return
+	}
+	claims := parseClaims(accessToken)
+	if claims == nil {
+		return
+	}
+	if sub, ok := claims["sub"].(string); ok {
+		response["sub"] = sub
+	}
+	if scope, ok := claims["scope"].(string); ok {
+		response["scope"] = scope
+	}
+	if exp, ok := claims["exp"].(float64); ok {
+		response["exp"] = int64(exp)
+	}
+	if iat, ok := claims["iat"].(float64); ok {
+		response["iat"] = int64(iat)
+	}
+	if aud, ok := claims["aud"]; ok {
+		response["aud"] = aud
+	}
 }
 
 func (h *IntrospectionHandler) forceLocalIssuer(response map[string]interface{}) {

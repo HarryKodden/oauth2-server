@@ -8,7 +8,25 @@ import (
 
 // LoadFromEnv loads configuration from environment variables and overrides YAML config
 func (c *Config) LoadFromEnv() {
-	// Server configuration overrides (env wins; keep YAML when env unset)
+	c.loadServerFromEnv()
+	c.loadLoggingFromEnv()
+	c.loadDatabaseFromEnv()
+	c.loadProxyFromEnv()
+	c.loadUpstreamProviderFromEnv()
+	c.loadUpstreamPromptPolicyFromEnv()
+	c.loadUpstreamPromptPoliciesFromEnv()
+	c.loadCIMDFromEnv()
+	c.loadSecurityFromEnv()
+	c.loadDPoPFromEnv()
+	c.loadAPIKeysFromEnv()
+	c.loadClientsFromEnv()
+	if err := c.loadInitialClientsFromEnv(); err != nil {
+		c.envErrors = append(c.envErrors, err)
+	}
+	c.loadUsersFromEnv()
+}
+
+func (c *Config) loadServerFromEnv() {
 	if publicBaseURL := os.Getenv("PUBLIC_BASE_URL"); publicBaseURL != "" {
 		c.PublicBaseURL = publicBaseURL
 	} else if c.PublicBaseURL == "" {
@@ -22,64 +40,58 @@ func (c *Config) LoadFromEnv() {
 	} else if c.Server.Port == 0 {
 		c.Server.Port = 8080
 	}
+}
 
-	// Logging configuration overrides
+func (c *Config) loadLoggingFromEnv() {
 	if loglevel := os.Getenv("LOG_LEVEL"); loglevel != "" {
 		c.Logging.Level = loglevel
 	}
-
 	if logformat := os.Getenv("LOG_FORMAT"); logformat != "" {
 		c.Logging.Format = logformat
 	} else {
-		// Default log format
 		c.Logging.Format = "text"
 	}
-
 	if enableAudit := os.Getenv("ENABLE_AUDIT_LOGGING"); enableAudit != "" {
 		c.Logging.EnableAudit = GetEnvBool("ENABLE_AUDIT_LOGGING", false)
 	} else {
-		// Default audit logging
 		c.Logging.EnableAudit = false
 	}
+}
 
-	// Database configuration overrides
+func (c *Config) loadDatabaseFromEnv() {
 	if storageType := os.Getenv("DATABASE_TYPE"); storageType != "" {
 		c.Database.Type = storageType
 	} else if c.Database.Type == "" {
 		c.Database.Type = "memory"
 	}
-
 	if storagePath := os.Getenv("DATABASE_PATH"); storagePath != "" {
 		c.Database.Path = storagePath
 	} else if c.Database.Path == "" {
 		c.Database.Path = "oauth2-server.db"
 	}
+}
 
-	// Proxy configuration overrides
+func (c *Config) loadProxyFromEnv() {
 	if trustHeaders := os.Getenv("TRUST_PROXY_HEADERS"); trustHeaders != "" {
 		c.TrustProxyHeaders = GetEnvBool("TRUST_PROXY_HEADERS", true)
 	}
-
 	if forceHTTPS := os.Getenv("FORCE_HTTPS"); forceHTTPS != "" {
 		c.ForceHTTPS = GetEnvBool("FORCE_HTTPS", false)
 	}
-
 	if trustedProxies := os.Getenv("TRUSTED_PROXIES"); trustedProxies != "" {
 		c.TrustedProxies = trustedProxies
 	}
+}
 
-	// Upstream provider configuration (moved from config.yaml for security)
-	c.loadUpstreamProviderFromEnv()
-	c.loadUpstreamPromptPolicyFromEnv()
-	c.loadUpstreamPromptPoliciesFromEnv()
-
-	// CIMD (Client-Initiated Metadata Discovery) configuration
-	// Environment variables:
-	// CIMD_ENABLED, CIMD_HTTP_PERMITTED, CIMD_QUERY_PERMITTED, CIMD_ALLOWLIST (comma separated)
-	// CIMD_METADATA_POLICY_ENABLED, CIMD_METADATA_POLICY, CIMD_CACHE_MAX_SECONDS, CIMD_ALWAYS_RETRIEVED
+func (c *Config) loadCIMDFromEnv() {
 	if c.CIMD == nil {
 		c.CIMD = &CIMDConfig{}
 	}
+	c.loadCIMDFlagsFromEnv()
+	c.loadCIMDLimitsFromEnv()
+}
+
+func (c *Config) loadCIMDFlagsFromEnv() {
 	if v := os.Getenv("CIMD_ENABLED"); v != "" {
 		c.CIMD.Enabled = GetEnvBool("CIMD_ENABLED", false)
 	}
@@ -99,72 +111,60 @@ func (c *Config) LoadFromEnv() {
 	if v := os.Getenv("CIMD_METADATA_POLICY"); v != "" {
 		c.CIMD.MetadataPolicy = v
 	}
-	if v := os.Getenv("CIMD_CACHE_MAX_SECONDS"); v != "" {
-		if i := GetEnvInt("CIMD_CACHE_MAX_SECONDS", 0); i > 0 {
-			c.CIMD.CacheMaxSeconds = i
-		}
-	}
 	if v := os.Getenv("CIMD_ALWAYS_RETRIEVED"); v != "" {
 		c.CIMD.AlwaysRetrieved = GetEnvBool("CIMD_ALWAYS_RETRIEVED", false)
 	}
+}
 
-	if v := os.Getenv("CIMD_FETCH_LIMIT"); v != "" {
-		if i := GetEnvInt("CIMD_FETCH_LIMIT", 0); i > 0 {
-			c.CIMD.FetchLimit = i
-		}
-	}
-	if v := os.Getenv("CIMD_FETCH_WINDOW_SECONDS"); v != "" {
-		if i := GetEnvInt("CIMD_FETCH_WINDOW_SECONDS", 0); i > 0 {
-			c.CIMD.FetchWindowSeconds = i
-		}
-	}
+func (c *Config) loadCIMDLimitsFromEnv() {
+	applyPositiveEnvInt(&c.CIMD.CacheMaxSeconds, "CIMD_CACHE_MAX_SECONDS")
+	applyPositiveEnvInt(&c.CIMD.FetchLimit, "CIMD_FETCH_LIMIT")
+	applyPositiveEnvInt(&c.CIMD.FetchWindowSeconds, "CIMD_FETCH_WINDOW_SECONDS")
+}
 
-	// Security configuration overrides
+func applyPositiveEnvInt(dst *int, key string) {
+	if os.Getenv(key) == "" {
+		return
+	}
+	if i := GetEnvInt(key, 0); i > 0 {
+		*dst = i
+	}
+}
+
+func (c *Config) loadSecurityFromEnv() {
 	if encryptionKey := os.Getenv("ENCRYPTION_KEY"); encryptionKey != "" {
 		c.Security.EncryptionKey = encryptionKey
 	}
-
 	if jwtKey := os.Getenv("JWT_SIGNING_KEY"); jwtKey != "" {
 		c.Security.JWTSecret = jwtKey
 	}
-
-	// Set token expiry with validation (must be positive)
-	expiry := GetEnvInt("TOKEN_EXPIRY_SECONDS", 3600)
-	if expiry <= 0 {
-		expiry = 3600
-	}
-	c.Security.TokenExpirySeconds = expiry
-
-	// Set refresh token expiry with validation (must be positive)
-	refreshExpiry := GetEnvInt("REFRESH_TOKEN_EXPIRY_SECONDS", 86400)
-	if refreshExpiry <= 0 {
-		refreshExpiry = 86400
-	}
-	c.Security.RefreshTokenExpirySeconds = refreshExpiry
-
-	// Set device code expiry with validation (must be positive)
-	deviceExpiry := GetEnvInt("DEVICE_CODE_EXPIRY_SECONDS", 600)
-	if deviceExpiry <= 0 {
-		deviceExpiry = 600
-	}
-	c.Security.DeviceCodeExpirySeconds = deviceExpiry
-
-	// Set authorization code expiry with validation (must be positive)
-	authzExpiry := GetEnvInt("AUTHORIZATION_CODE_EXPIRY_SECONDS", 600)
-	if authzExpiry <= 0 {
-		authzExpiry = 600
-	}
-	c.Security.AuthorizationCodeExpirySeconds = authzExpiry
-
-	if requireHTTPS := os.Getenv("REQUIRE_HTTPS"); requireHTTPS != "" {
+	c.Security.TokenExpirySeconds = positiveEnvInt("TOKEN_EXPIRY_SECONDS", 3600)
+	c.Security.RefreshTokenExpirySeconds = positiveEnvInt("REFRESH_TOKEN_EXPIRY_SECONDS", 86400)
+	c.Security.DeviceCodeExpirySeconds = positiveEnvInt("DEVICE_CODE_EXPIRY_SECONDS", 600)
+	c.Security.AuthorizationCodeExpirySeconds = positiveEnvInt("AUTHORIZATION_CODE_EXPIRY_SECONDS", 600)
+	if os.Getenv("REQUIRE_HTTPS") != "" {
 		c.Security.RequireHTTPS = GetEnvBool("REQUIRE_HTTPS", false)
 	}
-
-	if enablePKCE := os.Getenv("ENABLE_PKCE"); enablePKCE != "" {
+	if os.Getenv("ENABLE_PKCE") != "" {
 		c.Security.EnablePKCE = GetEnvBool("ENABLE_PKCE", true)
 	}
+	if os.Getenv("ALLOW_SYNTHETIC_ID_TOKEN") != "" {
+		c.Security.AllowSyntheticIDToken = GetEnvBool("ALLOW_SYNTHETIC_ID_TOKEN", false)
+	}
+	if os.Getenv("REQUIRE_PROXY_CONSENT") != "" {
+		c.Security.RequireProxyConsent = GetEnvBool("REQUIRE_PROXY_CONSENT", false)
+	}
+}
 
-	// DPoP (RFC 9449)
+func positiveEnvInt(key string, defaultValue int) int {
+	expiry := GetEnvInt(key, defaultValue)
+	if expiry <= 0 {
+		return defaultValue
+	}
+	return expiry
+}
+
+func (c *Config) loadDPoPFromEnv() {
 	if c.DPoP == nil {
 		c.DPoP = &DPoPConfig{}
 	}
@@ -177,52 +177,26 @@ func (c *Config) LoadFromEnv() {
 	if v := os.Getenv("DPOP_NONCE_REQUIRED"); v != "" {
 		c.DPoP.NonceRequired = GetEnvBool("DPOP_NONCE_REQUIRED", false)
 	}
-	if v := os.Getenv("DPOP_MAX_CLOCK_SKEW_SECONDS"); v != "" {
-		if i := GetEnvInt("DPOP_MAX_CLOCK_SKEW_SECONDS", 0); i > 0 {
-			c.DPoP.MaxClockSkewSeconds = i
-		}
-	}
+	applyPositiveEnvInt(&c.DPoP.MaxClockSkewSeconds, "DPOP_MAX_CLOCK_SKEW_SECONDS")
+}
 
-	if allowSynthetic := os.Getenv("ALLOW_SYNTHETIC_ID_TOKEN"); allowSynthetic != "" {
-		c.Security.AllowSyntheticIDToken = GetEnvBool("ALLOW_SYNTHETIC_ID_TOKEN", false)
-	}
-	if requireProxyConsent := os.Getenv("REQUIRE_PROXY_CONSENT"); requireProxyConsent != "" {
-		c.Security.RequireProxyConsent = GetEnvBool("REQUIRE_PROXY_CONSENT", false)
-	}
-
-	// API protection configuration
+func (c *Config) loadAPIKeysFromEnv() {
 	if apiKey := os.Getenv("API_KEY"); apiKey != "" {
 		c.Security.APIKey = apiKey
 	} else {
-		// Default API key for development
 		c.Security.APIKey = "dev-api-key-change-in-production"
 	}
-
-	if enableRegistrationAPI := os.Getenv("ENABLE_REGISTRATION_API"); enableRegistrationAPI != "" {
+	if os.Getenv("ENABLE_REGISTRATION_API") != "" {
 		c.Security.EnableRegistrationAPI = GetEnvBool("ENABLE_REGISTRATION_API", false)
 	}
-
-	if enableTrustAnchorAPI := os.Getenv("ENABLE_TRUST_ANCHOR_API"); enableTrustAnchorAPI != "" {
+	if os.Getenv("ENABLE_TRUST_ANCHOR_API") != "" {
 		c.Security.EnableTrustAnchorAPI = GetEnvBool("ENABLE_TRUST_ANCHOR_API", false)
 	}
-
 	if privilegedClientID := os.Getenv("PRIVILEGED_CLIENT_ID"); privilegedClientID != "" {
 		c.Security.PrivilegedClientID = privilegedClientID
 	} else if c.Security.PrivilegedClientID == "" {
-		// Default privileged client ID for development
 		c.Security.PrivilegedClientID = "privileged-client"
 	}
-
-	// Add support for dynamic client configuration via environment variables
-	c.loadClientsFromEnv()
-
-	// Multiline JSON list/map of initial clients (overrides same IDs from YAML / CLIENT_*)
-	if err := c.loadInitialClientsFromEnv(); err != nil {
-		c.envErrors = append(c.envErrors, err)
-	}
-
-	// Add support for dynamic user configuration via environment variables
-	c.loadUsersFromEnv()
 }
 
 // loadInitialClientsFromEnv loads clients from the INITIAL_CLIENTS multiline JSON env var.
@@ -412,56 +386,39 @@ func (c *Config) loadUpstreamProviderFromEnv() {
 }
 
 func (c *Config) loadUpstreamPromptPolicyFromEnv() {
-	// Prompt policy configuration for proxy->upstream redirects
-	//
-	// Environment variables:
-	// - UPSTREAM_PROMPT_POLICY_ENABLED (bool)
-	// - UPSTREAM_PROMPT_POLICY_MODE ("set_if_missing" | "override" | "append")
-	// - UPSTREAM_PROMPT_DEFAULT (e.g. "consent")
-	// - UPSTREAM_PROMPT_CUSTOM (e.g. "login")
-	// - UPSTREAM_PROMPT_CUSTOM_SCOPE (e.g. "eduID")
-	// - UPSTREAM_PROMPT_CUSTOM_AUTHZ_DETAILS_TYPE (e.g. "openid_credential")
-	// - UPSTREAM_PROMPT_CUSTOM_CREDENTIAL_CONFIGURATION_ID (e.g. "eduID")
-	//
-	// Backwards compatible env vars (deprecated):
-	// - UPSTREAM_PROMPT_EDUID, UPSTREAM_PROMPT_EDUID_SCOPE, UPSTREAM_PROMPT_EDUID_AUTHZ_DETAILS_TYPE, UPSTREAM_PROMPT_EDUID_CREDENTIAL_CONFIGURATION_ID
-	if v := os.Getenv("UPSTREAM_PROMPT_POLICY_ENABLED"); v != "" {
+	if os.Getenv("UPSTREAM_PROMPT_POLICY_ENABLED") != "" {
 		c.UpstreamPromptPolicy.Enabled = GetEnvBool("UPSTREAM_PROMPT_POLICY_ENABLED", false)
 	}
+	applyEnvString(&c.UpstreamPromptPolicy.Mode, "UPSTREAM_PROMPT_POLICY_MODE")
+	applyEnvString(&c.UpstreamPromptPolicy.DefaultPrompt, "UPSTREAM_PROMPT_DEFAULT")
+	applyEnvStringOrDeprecated(&c.UpstreamPromptPolicy.CustomPrompt, "UPSTREAM_PROMPT_CUSTOM", "UPSTREAM_PROMPT_EDUID")
+	applyEnvStringOrDeprecated(&c.UpstreamPromptPolicy.CustomScope, "UPSTREAM_PROMPT_CUSTOM_SCOPE", "UPSTREAM_PROMPT_EDUID_SCOPE")
+	applyEnvStringOrDeprecated(&c.UpstreamPromptPolicy.CustomAuthorizationDetailsType, "UPSTREAM_PROMPT_CUSTOM_AUTHZ_DETAILS_TYPE", "UPSTREAM_PROMPT_EDUID_AUTHZ_DETAILS_TYPE")
+	applyEnvStringOrDeprecated(&c.UpstreamPromptPolicy.CustomCredentialConfigurationID, "UPSTREAM_PROMPT_CUSTOM_CREDENTIAL_CONFIGURATION_ID", "UPSTREAM_PROMPT_EDUID_CREDENTIAL_CONFIGURATION_ID")
+}
 
-	if v := os.Getenv("UPSTREAM_PROMPT_POLICY_MODE"); v != "" {
-		c.UpstreamPromptPolicy.Mode = v
+func applyEnvString(dst *string, key string) {
+	if v := os.Getenv(key); v != "" {
+		*dst = v
 	}
+}
 
-	if v := os.Getenv("UPSTREAM_PROMPT_DEFAULT"); v != "" {
-		c.UpstreamPromptPolicy.DefaultPrompt = v
+func applyEnvStringOrDeprecated(dst *string, key, deprecated string) {
+	if applyEnvStringIfSet(dst, key) {
+		return
 	}
+	if v := os.Getenv(deprecated); v != "" && *dst == "" {
+		*dst = v
+	}
+}
 
-	if v := os.Getenv("UPSTREAM_PROMPT_CUSTOM"); v != "" {
-		c.UpstreamPromptPolicy.CustomPrompt = v
-	} else if v := os.Getenv("UPSTREAM_PROMPT_EDUID"); v != "" && c.UpstreamPromptPolicy.CustomPrompt == "" {
-		// Backwards compat
-		c.UpstreamPromptPolicy.CustomPrompt = v
+func applyEnvStringIfSet(dst *string, key string) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return false
 	}
-
-	if v := os.Getenv("UPSTREAM_PROMPT_CUSTOM_SCOPE"); v != "" {
-		c.UpstreamPromptPolicy.CustomScope = v
-	} else if v := os.Getenv("UPSTREAM_PROMPT_EDUID_SCOPE"); v != "" && c.UpstreamPromptPolicy.CustomScope == "" {
-		// Backwards compat
-		c.UpstreamPromptPolicy.CustomScope = v
-	}
-	if v := os.Getenv("UPSTREAM_PROMPT_CUSTOM_AUTHZ_DETAILS_TYPE"); v != "" {
-		c.UpstreamPromptPolicy.CustomAuthorizationDetailsType = v
-	} else if v := os.Getenv("UPSTREAM_PROMPT_EDUID_AUTHZ_DETAILS_TYPE"); v != "" && c.UpstreamPromptPolicy.CustomAuthorizationDetailsType == "" {
-		// Backwards compat
-		c.UpstreamPromptPolicy.CustomAuthorizationDetailsType = v
-	}
-	if v := os.Getenv("UPSTREAM_PROMPT_CUSTOM_CREDENTIAL_CONFIGURATION_ID"); v != "" {
-		c.UpstreamPromptPolicy.CustomCredentialConfigurationID = v
-	} else if v := os.Getenv("UPSTREAM_PROMPT_EDUID_CREDENTIAL_CONFIGURATION_ID"); v != "" && c.UpstreamPromptPolicy.CustomCredentialConfigurationID == "" {
-		// Backwards compat
-		c.UpstreamPromptPolicy.CustomCredentialConfigurationID = v
-	}
+	*dst = v
+	return true
 }
 
 func (c *Config) loadUpstreamPromptPoliciesFromEnv() {

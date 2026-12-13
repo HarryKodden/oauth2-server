@@ -7,12 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"oauth2-server/internal/auth"
 	"oauth2-server/internal/store/types"
-	"oauth2-server/internal/utils"
 	"oauth2-server/pkg/config"
-
-	"github.com/ory/fosite"
 )
 
 // ClientPatchMetadata supports selective updates. Pointer fields are applied only when present.
@@ -130,16 +126,30 @@ func (h *RegistrationHandler) handlePatchClient(w http.ResponseWriter, r *http.R
 }
 
 func applyClientPatch(base ClientMetadata, patch ClientPatchMetadata) (ClientMetadata, bool, error) {
-	rotateSecret := false
 	out := base
-
-	if patch.ClientSecret != nil {
-		if strings.TrimSpace(*patch.ClientSecret) == "" {
-			return ClientMetadata{}, false, fmt.Errorf("client_secret cannot be empty when provided")
-		}
-		out.ClientSecret = *patch.ClientSecret
-		rotateSecret = true
+	rotateSecret, err := applyClientPatchSecret(&out, patch)
+	if err != nil {
+		return ClientMetadata{}, false, err
 	}
+	applyClientPatchOAuthFields(&out, patch)
+	applyClientPatchProfileFields(&out, patch)
+	applyClientPatchDocumentFields(&out, patch)
+	applyClientPatchFlags(&out, patch)
+	return out, rotateSecret, nil
+}
+
+func applyClientPatchSecret(out *ClientMetadata, patch ClientPatchMetadata) (bool, error) {
+	if patch.ClientSecret == nil {
+		return false, nil
+	}
+	if strings.TrimSpace(*patch.ClientSecret) == "" {
+		return false, fmt.Errorf("client_secret cannot be empty when provided")
+	}
+	out.ClientSecret = *patch.ClientSecret
+	return true, nil
+}
+
+func applyClientPatchOAuthFields(out *ClientMetadata, patch ClientPatchMetadata) {
 	if patch.RedirectURIs != nil {
 		out.RedirectURIs = *patch.RedirectURIs
 	}
@@ -155,6 +165,9 @@ func applyClientPatch(base ClientMetadata, patch ClientPatchMetadata) (ClientMet
 	if patch.ResponseTypes != nil {
 		out.ResponseTypes = *patch.ResponseTypes
 	}
+}
+
+func applyClientPatchProfileFields(out *ClientMetadata, patch ClientPatchMetadata) {
 	if patch.ClientName != nil {
 		out.ClientName = *patch.ClientName
 	}
@@ -173,6 +186,9 @@ func applyClientPatch(base ClientMetadata, patch ClientPatchMetadata) (ClientMet
 	if patch.Contacts != nil {
 		out.Contacts = *patch.Contacts
 	}
+}
+
+func applyClientPatchDocumentFields(out *ClientMetadata, patch ClientPatchMetadata) {
 	if patch.TermsOfServiceURI != nil {
 		out.TermsOfServiceURI = *patch.TermsOfServiceURI
 	}
@@ -191,6 +207,9 @@ func applyClientPatch(base ClientMetadata, patch ClientPatchMetadata) (ClientMet
 	if patch.SoftwareVersion != nil {
 		out.SoftwareVersion = *patch.SoftwareVersion
 	}
+}
+
+func applyClientPatchFlags(out *ClientMetadata, patch ClientPatchMetadata) {
 	if patch.ForceAuthentication != nil {
 		out.ForceAuthentication = *patch.ForceAuthentication
 	}
@@ -205,11 +224,11 @@ func applyClientPatch(base ClientMetadata, patch ClientPatchMetadata) (ClientMet
 	}
 	if patch.ClearAttestationConfig != nil && *patch.ClearAttestationConfig {
 		out.AttestationConfig = nil
-	} else if patch.AttestationConfig != nil {
+		return
+	}
+	if patch.AttestationConfig != nil {
 		out.AttestationConfig = patch.AttestationConfig
 	}
-
-	return out, rotateSecret, nil
 }
 
 func (h *RegistrationHandler) metadataFromExistingClient(ctx context.Context, clientID string) (ClientMetadata, error) {
@@ -253,243 +272,6 @@ func (h *RegistrationHandler) metadataFromExistingClient(ctx context.Context, cl
 	}
 
 	return meta, nil
-}
-
-func (h *RegistrationHandler) persistClientMetadata(ctx context.Context, clientID string, metadata ClientMetadata, rotateSecret bool, fullReplace bool) (*clientPersistResult, error) {
-	isPublic := metadata.Public
-	if !metadata.Public {
-		isPublic = metadata.TokenEndpointAuthMethod == "none"
-	}
-
-	authMethod := metadata.TokenEndpointAuthMethod
-	if authMethod == "" {
-		if isPublic {
-			authMethod = "none"
-		} else {
-			authMethod = "client_secret_basic"
-		}
-	}
-	if authMethod == "none" {
-		isPublic = true
-	}
-
-	grantTypes := metadata.GrantTypes
-	if len(grantTypes) == 0 {
-		if fullReplace {
-			grantTypes = []string{"authorization_code"}
-		} else {
-			return nil, fmt.Errorf("grant_types cannot be empty")
-		}
-	}
-	responseTypes := metadata.ResponseTypes
-	if len(responseTypes) == 0 {
-		responseTypes = []string{"code"}
-	}
-
-	if authMethod == "private_key_jwt" && len(metadata.Jwks) == 0 && metadata.JwksURI == "" {
-		return nil, fmt.Errorf("private_key_jwt requires jwks or jwks_uri")
-	}
-	if authMethod == "client_secret_jwt" && isPublic {
-		return nil, fmt.Errorf("client_secret_jwt requires a confidential client with a secret")
-	}
-
-	parsedJWKS, err := auth.ParseClientJWKS(metadata.Jwks)
-	if err != nil {
-		return nil, fmt.Errorf("invalid jwks: %w", err)
-	}
-
-	var finalAttestationConfig *config.ClientAttestationConfig
-	if authMethod == "attest_jwt_client_auth" || authMethod == "attest_tls_client_auth" {
-		if metadata.AttestationConfig == nil {
-			return nil, fmt.Errorf("attestation configuration required for attestation-based authentication")
-		}
-		if err := metadata.AttestationConfig.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid attestation configuration: %w", err)
-		}
-		if metadata.AttestationConfig.ClientID != "" && metadata.AttestationConfig.ClientID != clientID {
-			return nil, fmt.Errorf("attestation config client_id must match the registered client_id")
-		}
-		if metadata.AttestationConfig.ClientID == "" {
-			metadata.AttestationConfig.ClientID = clientID
-		}
-		if err := h.resolveTrustAnchors(ctx, metadata.AttestationConfig); err != nil {
-			return nil, err
-		}
-		finalAttestationConfig = metadata.AttestationConfig
-
-		hasClientCredentials := false
-		for _, gt := range grantTypes {
-			if gt == "client_credentials" {
-				hasClientCredentials = true
-				break
-			}
-		}
-		if !hasClientCredentials {
-			grantTypes = append(grantTypes, "client_credentials")
-		}
-	} else if metadata.AttestationConfig != nil {
-		// Allow storing attestation config even if auth method is not attestation-based.
-		finalAttestationConfig = metadata.AttestationConfig
-		if finalAttestationConfig.ClientID == "" {
-			finalAttestationConfig.ClientID = clientID
-		}
-	}
-
-	var scopes []string
-	if metadata.Scope != "" {
-		scopes = splitScope(metadata.Scope)
-	}
-	if !contains(scopes, "openid") {
-		scopes = append(scopes, "openid")
-	}
-
-	// client_id is not auto-added; include it in metadata.Audience when needed.
-	audience := append([]string(nil), metadata.Audience...)
-	if h.config != nil && h.config.Security.PrivilegedClientID != "" && !contains(audience, h.config.Security.PrivilegedClientID) {
-		audience = append(audience, h.config.Security.PrivilegedClientID)
-	}
-
-	var claims []string
-	if metadata.Claims != "" {
-		claims = splitScope(metadata.Claims)
-	}
-
-	existing, err := h.storage.GetClient(ctx, clientID)
-	if err != nil {
-		return nil, err
-	}
-
-	var (
-		clientSecret string
-		hashedSecret []byte
-		rotated      bool
-	)
-
-	switch {
-	case isPublic:
-		hashedSecret = nil
-		clientSecret = ""
-	case rotateSecret:
-		clientSecret = metadata.ClientSecret
-		if clientSecret == "" {
-			return nil, fmt.Errorf("client_secret required when rotating secret")
-		}
-		hashedSecret, err = utils.HashSecret(clientSecret)
-		if err != nil {
-			return nil, fmt.Errorf("failed to hash client secret: %w", err)
-		}
-		rotated = true
-	default:
-		hashedSecret = existing.GetHashedSecret()
-		if secret, ok := GetClientSecret(ctx, clientID, h.storage, h.secretManager); ok {
-			clientSecret = secret
-		}
-	}
-
-	signingAlg := metadata.TokenEndpointAuthSigningAlgorithm
-	if signingAlg == "" {
-		switch authMethod {
-		case "client_secret_jwt":
-			signingAlg = "HS256"
-		case "private_key_jwt":
-			signingAlg = "RS256"
-		}
-	}
-
-	var secretBytes []byte
-	if !isPublic {
-		secretBytes = hashedSecret
-	}
-
-	newClient := &types.CustomClient{
-		DefaultClient: &fosite.DefaultClient{
-			ID:            clientID,
-			Secret:        secretBytes,
-			RedirectURIs:  metadata.RedirectURIs,
-			GrantTypes:    grantTypes,
-			ResponseTypes: responseTypes,
-			Scopes:        scopes,
-			Audience:      audience,
-			Public:        isPublic,
-		},
-		Claims:                            claims,
-		ForceAuthentication:               metadata.ForceAuthentication,
-		ForceConsent:                      metadata.ForceConsent,
-		JSONWebKeysURI:                    metadata.JwksURI,
-		JSONWebKeys:                       parsedJWKS,
-		TokenEndpointAuthMethod:           authMethod,
-		TokenEndpointAuthSigningAlgorithm: signingAlg,
-	}
-
-	if err := h.storage.UpdateClient(ctx, clientID, newClient); err != nil {
-		return nil, fmt.Errorf("failed to update client: %w", err)
-	}
-
-	if isPublic {
-		_ = h.storage.DeleteClientSecret(ctx, clientID)
-	} else if rotated {
-		encryptedSecret, err := h.secretManager.EncryptSecret(clientSecret)
-		if err != nil {
-			return nil, fmt.Errorf("failed to encrypt client secret: %w", err)
-		}
-		if err := h.storage.StoreClientSecret(ctx, clientID, encryptedSecret); err != nil {
-			return nil, fmt.Errorf("failed to store client secret: %w", err)
-		}
-	}
-
-	if finalAttestationConfig != nil {
-		if h.attestationManager != nil {
-			h.attestationManager.AddClientConfig(clientID, finalAttestationConfig)
-		}
-		if err := h.storage.StoreAttestationConfig(ctx, clientID, finalAttestationConfig); err != nil {
-			return nil, fmt.Errorf("failed to store attestation config: %w", err)
-		}
-	} else {
-		_ = h.storage.DeleteAttestationConfig(ctx, clientID)
-	}
-
-	responseSecret := ""
-	if !isPublic {
-		// Only echo plaintext secret when rotated; otherwise omit (caller already knows it).
-		if rotated {
-			responseSecret = clientSecret
-		}
-	}
-
-	resp := ClientResponse{
-		ClientID:                          clientID,
-		ClientSecret:                      responseSecret,
-		ClientSecretExpiresAt:             0,
-		ClientIdIssuedAt:                  0,
-		RedirectURIs:                      metadata.RedirectURIs,
-		TokenEndpointAuthMethod:           authMethod,
-		TokenEndpointAuthSigningAlgorithm: signingAlg,
-		GrantTypes:                        grantTypes,
-		ResponseTypes:                     responseTypes,
-		ClientName:                        metadata.ClientName,
-		ClientURI:                         metadata.ClientURI,
-		LogoURI:                           metadata.LogoURI,
-		Scope:                             strings.Join(scopes, " "),
-		Claims:                            strings.Join(claims, " "),
-		Contacts:                          metadata.Contacts,
-		TermsOfServiceURI:                 metadata.TermsOfServiceURI,
-		PolicyURI:                         metadata.PolicyURI,
-		JwksURI:                           metadata.JwksURI,
-		Jwks:                              metadata.Jwks,
-		SoftwareID:                        metadata.SoftwareID,
-		SoftwareVersion:                   metadata.SoftwareVersion,
-		ForceAuthentication:               metadata.ForceAuthentication,
-		ForceConsent:                      metadata.ForceConsent,
-		Audience:                          audience,
-		AttestationConfig:                 finalAttestationConfig,
-		Public:                            isPublic,
-	}
-
-	return &clientPersistResult{
-		Response:      resp,
-		PlainSecret:   clientSecret,
-		RotatedSecret: rotated,
-	}, nil
 }
 
 type clientPersistHTTPError struct {

@@ -46,141 +46,124 @@ func NewAuthorizationIntrospectionHandler(oauth2Provider fosite.OAuth2Provider, 
 // ServeHTTP handles authorization introspection requests
 func (h *AuthorizationIntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Log.Printf("🔍 AuthorizationIntrospectionHandler.ServeHTTP called")
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	if err := r.ParseForm(); err != nil {
-		h.Log.Errorf("❌ Failed to parse form: %v", err)
-		http.Error(w, "Bad Request", http.StatusBadRequest)
-		return
-	}
-
-	accessToken := r.FormValue("access-token")
-	if accessToken == "" {
-		h.Log.Errorf("❌ Missing access-token parameter")
-		http.Error(w, "Missing access-token parameter", http.StatusBadRequest)
-		return
-	}
-
-	// Extract client credentials from Basic Auth
-	clientID, clientSecret, ok := r.BasicAuth()
+	accessToken, clientID, ok := h.parseAuthorizationIntrospectionRequest(w, r)
 	if !ok {
-		h.Log.Errorf("❌ Missing Basic Auth credentials")
-		http.Error(w, "Client authentication required", http.StatusUnauthorized)
 		return
 	}
-
-	// Validate client credentials
-	client, err := h.Storage.GetClient(r.Context(), clientID)
-	if err != nil {
-		h.Log.Errorf("❌ Unknown client: %s", clientID)
-		http.Error(w, "Invalid client", http.StatusUnauthorized)
-		return
-	}
-
-	if !utils.ValidateSecret(clientSecret, client.GetHashedSecret()) {
-		h.Log.Errorf("❌ Invalid client secret for client: %s", clientID)
-		http.Error(w, "Invalid client credentials", http.StatusUnauthorized)
-		return
-	}
-
-	// Introspect the token using Fosite but bypass client authorization by using privileged client context
 	tokenDetails, err := h.introspectTokenWithPrivilegedAccess(accessToken)
 	if err != nil {
 		h.Log.Errorf("❌ Failed to introspect token: %v", err)
 		http.Error(w, "Invalid token", http.StatusBadRequest)
 		return
 	}
-
 	h.Log.Printf("✅ Token introspected successfully: %+v", tokenDetails)
-	// Check if token is active
+	if h.writeInactiveOrProxyAuthzUserinfo(w, r, accessToken, tokenDetails) {
+		return
+	}
+	if !h.authorizeAuthzIntrospectionAudience(w, r, clientID, tokenDetails) {
+		return
+	}
+	h.writeLocalAuthzUserinfoPair(w, accessToken, tokenDetails)
+}
+
+func (h *AuthorizationIntrospectionHandler) parseAuthorizationIntrospectionRequest(w http.ResponseWriter, r *http.Request) (accessToken, clientID string, ok bool) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return "", "", false
+	}
+	if err := r.ParseForm(); err != nil {
+		h.Log.Errorf("❌ Failed to parse form: %v", err)
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return "", "", false
+	}
+	accessToken = r.FormValue("access-token")
+	if accessToken == "" {
+		h.Log.Errorf("❌ Missing access-token parameter")
+		http.Error(w, "Missing access-token parameter", http.StatusBadRequest)
+		return "", "", false
+	}
+	var clientSecret string
+	clientID, clientSecret, ok = r.BasicAuth()
+	if !ok {
+		h.Log.Errorf("❌ Missing Basic Auth credentials")
+		http.Error(w, "Client authentication required", http.StatusUnauthorized)
+		return "", "", false
+	}
+	client, err := h.Storage.GetClient(r.Context(), clientID)
+	if err != nil {
+		h.Log.Errorf("❌ Unknown client: %s", clientID)
+		http.Error(w, "Invalid client", http.StatusUnauthorized)
+		return "", "", false
+	}
+	if !utils.ValidateSecret(clientSecret, client.GetHashedSecret()) {
+		h.Log.Errorf("❌ Invalid client secret for client: %s", clientID)
+		http.Error(w, "Invalid client credentials", http.StatusUnauthorized)
+		return "", "", false
+	}
+	return accessToken, clientID, true
+}
+
+func writeAuthzIntrospectionPair(w http.ResponseWriter, tokenDetails map[string]interface{}, userInfo interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"token_details": tokenDetails,
+		"user_info":     userInfo,
+	})
+}
+
+func (h *AuthorizationIntrospectionHandler) writeInactiveOrProxyAuthzUserinfo(w http.ResponseWriter, r *http.Request, accessToken string, tokenDetails map[string]interface{}) bool {
 	active, _ := tokenDetails["active"].(bool)
 	if !active {
 		h.Log.Errorf("❌ Token is not active")
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"token_details": tokenDetails,
-			"user_info":     nil,
-		})
-		return
+		writeAuthzIntrospectionPair(w, tokenDetails, nil)
+		return true
 	}
-
-	// Check if this is a proxy token - if so, translate to upstream token and call upstream userinfo
-	if proxyToken, ok := tokenDetails["proxy_token"].(bool); ok && proxyToken {
-		h.Log.Printf("ℹ️ Proxy token detected, translating to upstream token for userinfo call")
-
-		// Translate proxy token to upstream token (similar to userinfo handler logic)
-		upstreamToken, err := h.getUpstreamTokenFromProxyToken(r.Context(), accessToken)
-		if err != nil {
-			h.Log.Errorf("❌ Failed to translate proxy token to upstream token: %v", err)
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"token_details": tokenDetails,
-				"user_info":     nil,
-			})
-			return
-		}
-
-		// Call upstream userinfo endpoint with upstream token
-		userInfo, err := h.callUpstreamUserinfo(upstreamToken)
-		if err != nil {
-			h.Log.Errorf("❌ Failed to call upstream userinfo: %v", err)
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"token_details": tokenDetails,
-				"user_info":     nil,
-			})
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"token_details": tokenDetails,
-			"user_info":     userInfo,
-		})
-		return
+	proxyToken, ok := tokenDetails["proxy_token"].(bool)
+	if !ok || !proxyToken {
+		return false
 	}
+	h.Log.Printf("ℹ️ Proxy token detected, translating to upstream token for userinfo call")
+	upstreamToken, err := h.getUpstreamTokenFromProxyToken(r.Context(), accessToken)
+	if err != nil {
+		h.Log.Errorf("❌ Failed to translate proxy token to upstream token: %v", err)
+		writeAuthzIntrospectionPair(w, tokenDetails, nil)
+		return true
+	}
+	userInfo, err := h.callUpstreamUserinfo(upstreamToken)
+	if err != nil {
+		h.Log.Errorf("❌ Failed to call upstream userinfo: %v", err)
+		writeAuthzIntrospectionPair(w, tokenDetails, nil)
+		return true
+	}
+	writeAuthzIntrospectionPair(w, tokenDetails, userInfo)
+	return true
+}
 
-	// Get client ID from token details
+func (h *AuthorizationIntrospectionHandler) authorizeAuthzIntrospectionAudience(w http.ResponseWriter, r *http.Request, clientID string, tokenDetails map[string]interface{}) bool {
 	tokenClientID, ok := tokenDetails["client_id"].(string)
 	if !ok {
 		h.Log.Errorf("❌ Token missing client_id")
 		http.Error(w, "Invalid token", http.StatusBadRequest)
-		return
+		return false
 	}
-
-	// Check if the authenticated client is an audience of the token's client
 	tokenClient, err := h.Storage.GetClient(r.Context(), tokenClientID)
 	if err != nil {
 		h.Log.Errorf("❌ Failed to get token client: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
+		return false
 	}
-
-	// Same client may always introspect its own tokens (client_id is not
-	// auto-injected into registered audience). Cross-client access requires
-	// membership in the token client's audience whitelist, or privileged status.
 	isSameClient := clientID == tokenClientID
-	tokenAudiences := tokenClient.GetAudience()
-	isAudience := false
-	for _, audience := range tokenAudiences {
-		if audience == clientID {
-			isAudience = true
-			break
-		}
-	}
-
+	isAudience := contains(tokenClient.GetAudience(), clientID)
 	isPrivileged := clientID == h.Config.Security.PrivilegedClientID
-
-	if !isSameClient && !isAudience && !isPrivileged {
-		h.Log.Errorf("❌ Client %s is not an audience for token client %s and is not privileged", clientID, tokenClientID)
-		http.Error(w, "Unauthorized", http.StatusForbidden)
-		return
+	if isSameClient || isAudience || isPrivileged {
+		return true
 	}
+	h.Log.Errorf("❌ Client %s is not an audience for token client %s and is not privileged", clientID, tokenClientID)
+	http.Error(w, "Unauthorized", http.StatusForbidden)
+	return false
+}
 
-	// Call userinfo endpoint
+func (h *AuthorizationIntrospectionHandler) writeLocalAuthzUserinfoPair(w http.ResponseWriter, accessToken string, tokenDetails map[string]interface{}) {
 	userinfoReq, err := http.NewRequest("GET", h.Config.PublicBaseURL+"/userinfo", nil)
 	if err != nil {
 		h.Log.Errorf("❌ Failed to create userinfo request: %v", err)
@@ -188,7 +171,6 @@ func (h *AuthorizationIntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *
 		return
 	}
 	userinfoReq.Header.Set("Authorization", "Bearer "+accessToken)
-
 	userinfoResp, err := http.DefaultClient.Do(userinfoReq)
 	if err != nil {
 		h.Log.Errorf("❌ Failed to call userinfo: %v", err)
@@ -196,19 +178,12 @@ func (h *AuthorizationIntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *
 		return
 	}
 	defer userinfoResp.Body.Close()
-
 	var userInfo interface{}
 	if err := json.NewDecoder(userinfoResp.Body).Decode(&userInfo); err != nil {
 		h.Log.Errorf("❌ Failed to parse userinfo response: %v", err)
 		userInfo = nil
 	}
-
-	// Return response
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"token_details": tokenDetails,
-		"user_info":     userInfo,
-	})
+	writeAuthzIntrospectionPair(w, tokenDetails, userInfo)
 }
 
 // introspectTokenWithPrivilegedAccess performs token introspection using Fosite with privileged access
@@ -360,62 +335,74 @@ func (rc *authResponseCapture) WriteHeader(statusCode int) {
 // getUpstreamTokenFromProxyToken translates a proxy access token to its upstream equivalent
 func (h *AuthorizationIntrospectionHandler) getUpstreamTokenFromProxyToken(ctx context.Context, proxyToken string) (string, error) {
 	h.Log.Printf("🔄 [PROXY-TRANSLATE] Translating proxy token to upstream token")
-
-	// First, try to get upstream token mapping from AccessTokenToIssuerStateMap
-	if h.AccessTokenToIssuerStateMap != nil {
-		if mappingJSON, exists := (*h.AccessTokenToIssuerStateMap)[proxyToken]; exists {
-			h.Log.Printf("✅ [PROXY-TRANSLATE] Found mapping in AccessTokenToIssuerStateMap")
-			var mapping map[string]interface{}
-			if err := json.Unmarshal([]byte(mappingJSON), &mapping); err != nil {
-				h.Log.Printf("⚠️ [PROXY-TRANSLATE] Failed to unmarshal mapping JSON: %v", err)
-			} else {
-				if upstreamTokens, ok := mapping["upstream_tokens"].(map[string]interface{}); ok {
-					if accessToken, ok := upstreamTokens["access_token"].(string); ok && accessToken != "" {
-						previewLen := len(accessToken)
-						if previewLen > 20 {
-							previewLen = 20
-						}
-						h.Log.Printf("✅ [PROXY-TRANSLATE] Found upstream token in AccessTokenToIssuerStateMap: %s...", accessToken[:previewLen])
-						return accessToken, nil
-					}
-				}
-			}
-		}
+	if token, ok := h.upstreamAccessTokenFromIssuerStateMap(proxyToken); ok {
+		return token, nil
 	}
-
-	// Fallback: Try persistent storage
 	upstreamTokenFromStorage, _, _, _, storageErr := h.Storage.GetUpstreamTokenMapping(ctx, proxyToken)
 	if storageErr == nil && upstreamTokenFromStorage != "" {
 		h.Log.Printf("✅ [PROXY-TRANSLATE] Found upstream token in persistent storage: %s...", upstreamTokenFromStorage[:20])
 		return upstreamTokenFromStorage, nil
 	}
 	h.Log.Printf("⚠️ [PROXY-TRANSLATE] No upstream token mapping found in storage (%v), trying session claims", storageErr)
+	return h.upstreamAccessTokenFromIntrospection(ctx, proxyToken)
+}
 
-	// Fallback: Use fosite's introspection to validate the proxy token and get session data
+func (h *AuthorizationIntrospectionHandler) upstreamAccessTokenFromIssuerStateMap(proxyToken string) (string, bool) {
+	if h.AccessTokenToIssuerStateMap == nil {
+		return "", false
+	}
+	mappingJSON, exists := (*h.AccessTokenToIssuerStateMap)[proxyToken]
+	if !exists {
+		return "", false
+	}
+	h.Log.Printf("✅ [PROXY-TRANSLATE] Found mapping in AccessTokenToIssuerStateMap")
+	var mapping map[string]interface{}
+	if err := json.Unmarshal([]byte(mappingJSON), &mapping); err != nil {
+		h.Log.Printf("⚠️ [PROXY-TRANSLATE] Failed to unmarshal mapping JSON: %v", err)
+		return "", false
+	}
+	upstreamTokens, ok := mapping["upstream_tokens"].(map[string]interface{})
+	if !ok {
+		return "", false
+	}
+	accessToken, ok := upstreamTokens["access_token"].(string)
+	if !ok || accessToken == "" {
+		return "", false
+	}
+	previewLen := len(accessToken)
+	if previewLen > 20 {
+		previewLen = 20
+	}
+	h.Log.Printf("✅ [PROXY-TRANSLATE] Found upstream token in AccessTokenToIssuerStateMap: %s...", accessToken[:previewLen])
+	return accessToken, true
+}
+
+func (h *AuthorizationIntrospectionHandler) upstreamAccessTokenFromIntrospection(ctx context.Context, proxyToken string) (string, error) {
 	_, requester, err := h.OAuth2Provider.IntrospectToken(ctx, proxyToken, fosite.AccessToken, &openid.DefaultSession{})
 	if err != nil {
 		h.Log.Printf("⚠️ [PROXY-TRANSLATE] Token introspection failed (%v), assuming direct upstream token (device flow)", err)
-		// For device flow, the token itself is the upstream token
 		return proxyToken, nil
 	}
 	h.Log.Printf("✅ [PROXY-TRANSLATE] Token introspection successful")
-
 	session := requester.GetSession()
 	if session == nil {
 		return "", fmt.Errorf("no session found in proxy token")
 	}
-
-	// Extract upstream token from session claims
-	if defaultSession, ok := session.(*openid.DefaultSession); ok && defaultSession.Claims != nil && defaultSession.Claims.Extra != nil {
-		if token, ok := defaultSession.Claims.Extra["upstream_token"].(string); ok {
-			h.Log.Printf("✅ [PROXY-TRANSLATE] Found upstream token in session claims: %s...", token[:20])
-			return token, nil
-		}
+	if token := upstreamTokenFromDefaultSessionExtra(session); token != "" {
+		h.Log.Printf("✅ [PROXY-TRANSLATE] Found upstream token in session claims: %s...", token[:20])
+		return token, nil
 	}
-
-	// For device flow proxy tokens, the access token itself is the upstream token
 	h.Log.Printf("ℹ️ [PROXY-TRANSLATE] No upstream token in session claims, using proxy token directly (likely device flow)")
 	return proxyToken, nil
+}
+
+func upstreamTokenFromDefaultSessionExtra(session fosite.Session) string {
+	defaultSession, ok := session.(*openid.DefaultSession)
+	if !ok || defaultSession.Claims == nil || defaultSession.Claims.Extra == nil {
+		return ""
+	}
+	token, _ := defaultSession.Claims.Extra["upstream_token"].(string)
+	return token
 }
 
 // callUpstreamUserinfo calls the upstream userinfo endpoint with the upstream access token

@@ -77,52 +77,52 @@ func parseAuthorizationDetailsItems(authorizationDetailsJSON string) ([]authoriz
 // - If a matcher value is empty, it is ignored.
 // - If it is non-empty, it must match for the policy to match.
 func policyRuleMatches(effectiveScopes []string, authorizationDetailsJSON string, rule config.UpstreamPromptPolicyRule) bool {
-	// At least one matcher should be configured; otherwise it's too easy to accidentally match everything.
-	hasAnyMatcher := strings.TrimSpace(rule.MatchScope) != "" ||
-		strings.TrimSpace(rule.MatchAuthorizationDetailsType) != "" ||
-		strings.TrimSpace(rule.MatchCredentialConfigurationID) != ""
-	if !hasAnyMatcher {
+	if !policyHasAnyMatcher(rule) {
 		return false
 	}
+	if !policyScopeMatcherOK(effectiveScopes, rule) {
+		return false
+	}
+	return policyAuthorizationDetailsMatcherOK(authorizationDetailsJSON, rule)
+}
 
-	// Scope matcher
-	if want := strings.TrimSpace(rule.MatchScope); want != "" {
-		found := false
-		for _, s := range effectiveScopes {
-			if s == want {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
+func policyHasAnyMatcher(rule config.UpstreamPromptPolicyRule) bool {
+	return strings.TrimSpace(rule.MatchScope) != "" ||
+		strings.TrimSpace(rule.MatchAuthorizationDetailsType) != "" ||
+		strings.TrimSpace(rule.MatchCredentialConfigurationID) != ""
+}
+
+func policyScopeMatcherOK(effectiveScopes []string, rule config.UpstreamPromptPolicyRule) bool {
+	want := strings.TrimSpace(rule.MatchScope)
+	if want == "" {
+		return true
+	}
+	for _, s := range effectiveScopes {
+		if s == want {
+			return true
 		}
 	}
+	return false
+}
 
-	// authorization_details matcher
+func policyAuthorizationDetailsMatcherOK(authorizationDetailsJSON string, rule config.UpstreamPromptPolicyRule) bool {
 	wantType := strings.TrimSpace(rule.MatchAuthorizationDetailsType)
 	wantCredID := strings.TrimSpace(rule.MatchCredentialConfigurationID)
-	if wantType != "" || wantCredID != "" {
-		details, ok := parseAuthorizationDetailsItems(authorizationDetailsJSON)
-		if !ok {
-			return false
-		}
-
-		itemMatched := false
-		for _, d := range details {
-			if wantType != "" && d.Type != wantType {
-				continue
-			}
-			if wantCredID != "" && d.CredentialConfigurationID != wantCredID {
-				continue
-			}
-			itemMatched = true
-			break
-		}
-		if !itemMatched {
-			return false
-		}
+	if wantType == "" && wantCredID == "" {
+		return true
 	}
-
-	return true
+	details, ok := parseAuthorizationDetailsItems(authorizationDetailsJSON)
+	if !ok {
+		return false
+	}
+	for _, d := range details {
+		if wantType != "" && d.Type != wantType {
+			continue
+		}
+		if wantCredID != "" && d.CredentialConfigurationID != wantCredID {
+			continue
+		}
+		return true
+	}
+	return false
 }

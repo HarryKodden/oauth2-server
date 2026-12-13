@@ -136,47 +136,80 @@ func (v *Verifier) Verify(proofJWT, method, htu, accessToken string) (*Proof, er
 func (v *Verifier) VerifyWithOptions(proofJWT, method, htu string, opts VerifyOptions) (*Proof, error) {
 	v.cleanOnce.Do(func() { go v.cleanupLoop() })
 
-	if strings.TrimSpace(proofJWT) == "" {
-		return nil, ErrMissingProof
-	}
-
-	joseAlgs := supportedJoseAlgs()
-	parsed, err := jose.ParseSigned(proofJWT, joseAlgs)
+	parsed, hdr, err := parseDPoPToken(proofJWT)
 	if err != nil {
-		return nil, fmt.Errorf("%w: parse failed: %v", ErrInvalidProof, err)
+		return nil, err
 	}
-	if len(parsed.Signatures) == 0 {
-		return nil, fmt.Errorf("%w: missing protected header", ErrInvalidProof)
-	}
-	hdr := parsed.Signatures[0].Header
-
-	typ, _ := hdr.ExtraHeaders[jose.HeaderKey("typ")].(string)
-	if !strings.EqualFold(typ, JWTType) {
-		return nil, fmt.Errorf("%w: typ must be %s", ErrInvalidProof, JWTType)
-	}
-	if hdr.Algorithm == "" || strings.EqualFold(string(hdr.Algorithm), "none") {
-		return nil, ErrUnsupportedAlg
-	}
-	if !isSupportedAlg(string(hdr.Algorithm)) {
-		return nil, ErrUnsupportedAlg
-	}
-	if hdr.JSONWebKey == nil {
-		return nil, fmt.Errorf("%w: jwk header required", ErrInvalidProof)
-	}
-	if !hdr.JSONWebKey.IsPublic() {
-		return nil, fmt.Errorf("%w: jwk must be a public key", ErrInvalidProof)
+	if err := validateDPoPHeader(hdr); err != nil {
+		return nil, err
 	}
 
 	payload, err := parsed.Verify(hdr.JSONWebKey)
 	if err != nil {
 		return nil, fmt.Errorf("%w: signature verification failed: %v", ErrInvalidProof, err)
 	}
-
 	var claims map[string]interface{}
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return nil, fmt.Errorf("%w: invalid claims JSON: %v", ErrInvalidProof, err)
 	}
 
+	proof, err := extractDPoPProofClaims(claims, method, htu, v.MaxSkew)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.validateDPoPNonce(opts, proof.Nonce); err != nil {
+		return nil, err
+	}
+	if err := validateDPoPATH(opts.AccessToken, proof.ATH); err != nil {
+		return nil, err
+	}
+
+	jkt, err := Thumbprint(hdr.JSONWebKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: jkt computation failed: %v", ErrInvalidProof, err)
+	}
+	if err := v.rememberJTI(proof.JTI); err != nil {
+		return nil, err
+	}
+	proof.JKT = jkt
+	return proof, nil
+}
+
+func parseDPoPToken(proofJWT string) (*jose.JSONWebSignature, jose.Header, error) {
+	if strings.TrimSpace(proofJWT) == "" {
+		return nil, jose.Header{}, ErrMissingProof
+	}
+	parsed, err := jose.ParseSigned(proofJWT, supportedJoseAlgs())
+	if err != nil {
+		return nil, jose.Header{}, fmt.Errorf("%w: parse failed: %v", ErrInvalidProof, err)
+	}
+	if len(parsed.Signatures) == 0 {
+		return nil, jose.Header{}, fmt.Errorf("%w: missing protected header", ErrInvalidProof)
+	}
+	return parsed, parsed.Signatures[0].Header, nil
+}
+
+func validateDPoPHeader(hdr jose.Header) error {
+	typ, _ := hdr.ExtraHeaders[jose.HeaderKey("typ")].(string)
+	if !strings.EqualFold(typ, JWTType) {
+		return fmt.Errorf("%w: typ must be %s", ErrInvalidProof, JWTType)
+	}
+	if hdr.Algorithm == "" || strings.EqualFold(string(hdr.Algorithm), "none") {
+		return ErrUnsupportedAlg
+	}
+	if !isSupportedAlg(string(hdr.Algorithm)) {
+		return ErrUnsupportedAlg
+	}
+	if hdr.JSONWebKey == nil {
+		return fmt.Errorf("%w: jwk header required", ErrInvalidProof)
+	}
+	if !hdr.JSONWebKey.IsPublic() {
+		return fmt.Errorf("%w: jwk must be a public key", ErrInvalidProof)
+	}
+	return nil
+}
+
+func extractDPoPProofClaims(claims map[string]interface{}, method, htu string, maxSkew time.Duration) (*Proof, error) {
 	jti, _ := claims["jti"].(string)
 	if jti == "" {
 		return nil, fmt.Errorf("%w: jti required", ErrInvalidProof)
@@ -189,57 +222,17 @@ func (v *Verifier) VerifyWithOptions(proofJWT, method, htu string, opts VerifyOp
 	if !htuEqual(htuClaim, htu) {
 		return nil, ErrHTUMismatch
 	}
-
 	iat, err := claimAsTime(claims["iat"])
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid iat: %v", ErrInvalidProof, err)
 	}
 	now := time.Now().UTC()
-	if iat.After(now.Add(v.MaxSkew)) || iat.Before(now.Add(-v.MaxSkew)) {
+	if iat.After(now.Add(maxSkew)) || iat.Before(now.Add(-maxSkew)) {
 		return nil, ErrClockSkew
 	}
-
-	nonce, _ := claims["nonce"].(string)
-	requireNonce := opts.RequireNonce || v.RequireNonce
-	if requireNonce {
-		if nonce == "" {
-			return nil, ErrUseNonce
-		}
-		if v.Nonces == nil {
-			return nil, ErrInvalidNonce
-		}
-		if err := v.Nonces.Consume(nonce); err != nil {
-			return nil, ErrUseNonce
-		}
-	} else if nonce != "" && v.Nonces != nil {
-		// Optional nonce present: must still be valid if provided
-		if err := v.Nonces.Consume(nonce); err != nil {
-			return nil, ErrInvalidNonce
-		}
-	}
-
 	ath, _ := claims["ath"].(string)
-	if opts.AccessToken != "" {
-		if ath == "" {
-			return nil, ErrMissingATH
-		}
-		expected := AccessTokenHash(opts.AccessToken)
-		if ath != expected {
-			return nil, ErrATHMismatch
-		}
-	}
-
-	jkt, err := Thumbprint(hdr.JSONWebKey)
-	if err != nil {
-		return nil, fmt.Errorf("%w: jkt computation failed: %v", ErrInvalidProof, err)
-	}
-
-	if _, loaded := v.seen.LoadOrStore(jti, now.Add(v.jtiTTL).Unix()); loaded {
-		return nil, ErrReplay
-	}
-
+	nonce, _ := claims["nonce"].(string)
 	return &Proof{
-		JKT:   jkt,
 		JTI:   jti,
 		HTM:   strings.ToUpper(htm),
 		HTU:   htuClaim,
@@ -247,6 +240,52 @@ func (v *Verifier) VerifyWithOptions(proofJWT, method, htu string, opts VerifyOp
 		ATH:   ath,
 		Nonce: nonce,
 	}, nil
+}
+
+func (v *Verifier) validateDPoPNonce(opts VerifyOptions, nonce string) error {
+	requireNonce := opts.RequireNonce || v.RequireNonce
+	if requireNonce {
+		return v.consumeRequiredNonce(nonce)
+	}
+	if nonce != "" && v.Nonces != nil {
+		if err := v.Nonces.Consume(nonce); err != nil {
+			return ErrInvalidNonce
+		}
+	}
+	return nil
+}
+
+func (v *Verifier) consumeRequiredNonce(nonce string) error {
+	if nonce == "" {
+		return ErrUseNonce
+	}
+	if v.Nonces == nil {
+		return ErrInvalidNonce
+	}
+	if err := v.Nonces.Consume(nonce); err != nil {
+		return ErrUseNonce
+	}
+	return nil
+}
+
+func validateDPoPATH(accessToken, ath string) error {
+	if accessToken == "" {
+		return nil
+	}
+	if ath == "" {
+		return ErrMissingATH
+	}
+	if ath != AccessTokenHash(accessToken) {
+		return ErrATHMismatch
+	}
+	return nil
+}
+
+func (v *Verifier) rememberJTI(jti string) error {
+	if _, loaded := v.seen.LoadOrStore(jti, time.Now().UTC().Add(v.jtiTTL).Unix()); loaded {
+		return ErrReplay
+	}
+	return nil
 }
 
 // ExtractJKTFromProof parses a DPoP proof enough to return the jwk thumbprint

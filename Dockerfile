@@ -32,7 +32,7 @@ RUN VERSION=${VERSION:-$(git describe --tags --always 2>/dev/null || echo dev)} 
                   -X 'main.GitCommit=${GIT_COMMIT_SHORT}' \
                   -X 'main.BuildTime=${BUILD_TIME_FORMATTED}'" \
         -o oauth2-server \
-        cmd/server/main.go
+        ./cmd/server
 
 # Final stage - pin Alpine minor line and pull security fixes at build time
 FROM alpine:3.22

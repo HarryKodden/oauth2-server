@@ -103,24 +103,24 @@ stop-mock-provider:
 build:
 	@echo "🔨 Building OAuth2 server..."
 	@mkdir -p bin
-	go build -ldflags "-s -w" -o bin/oauth2-server cmd/server/main.go
+	go build -ldflags "-s -w" -o bin/oauth2-server ./cmd/server
 	@echo "✅ Build completed: bin/oauth2-server"
 
 # Check for compilation errors without building
 check:
 	@echo "🔍 Checking for compilation errors..."
-	go build -o /dev/null cmd/server/main.go
+	go build -o /dev/null ./cmd/server
 	@echo "✅ No compilation errors found"
 
 # Run the application
 run:
 	@echo "🚀 Starting OAuth2 server..."
-	go run cmd/server/main.go
+	go run ./cmd/server
 
 # Run the application in proxy mode
 run-proxy:
 	@echo "🔄 Starting OAuth2 server in proxy mode..."
-	UPSTREAM_PROVIDER_URL="http://localhost:9999" UPSTREAM_CLIENT_ID="upstream_client" UPSTREAM_CLIENT_SECRET="upstream_secret" ENABLE_TRUST_ANCHOR_API=true API_KEY="$(API_KEY)" go run cmd/server/main.go
+	UPSTREAM_PROVIDER_URL="http://localhost:9999" UPSTREAM_CLIENT_ID="upstream_client" UPSTREAM_CLIENT_SECRET="upstream_secret" ENABLE_TRUST_ANCHOR_API=true API_KEY="$(API_KEY)" go run ./cmd/server
 
 # Run with live reload (requires air: go install github.com/cosmtrek/air@latest)
 dev:
@@ -566,7 +566,7 @@ build-version:
 	GIT_COMMIT=$$(git rev-parse --short HEAD); \
 	BUILD_TIME=$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
 	go build -ldflags "-s -w -X main.Version=$$VERSION -X main.GitCommit=$$GIT_COMMIT -X main.BuildTime=$$BUILD_TIME" \
-		-o bin/oauth2-server cmd/server/main.go
+		-o bin/oauth2-server ./cmd/server
 	@echo "✅ Build completed: bin/oauth2-server"
 
 # Manual release: create and push a version tag (triggers release.yml once)

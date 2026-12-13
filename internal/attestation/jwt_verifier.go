@@ -174,106 +174,145 @@ func (v *JWTVerifier) verifyWithoutCertificate(token string, payloadB64 string, 
 
 // verifyJWTSignature verifies JWT signature and extracts claims
 func (v *JWTVerifier) verifyJWTSignature(token string, keyFunc jwt.Keyfunc) (*AttestationResult, error) {
-	parsedToken, err := jwt.Parse(token, keyFunc)
+	claims, err := parseVerifiedMapClaims(token, keyFunc)
 	if err != nil {
-		fmt.Printf("[DEBUG] JWT signature verification failed: %v\n", err)
-		return nil, fmt.Errorf("JWT verification failed: %w", err)
+		return nil, err
 	}
 
-	if !parsedToken.Valid {
-		fmt.Printf("[DEBUG] JWT token is not valid after parsing\n")
-		return nil, fmt.Errorf("invalid JWT token")
-	}
-
-	fmt.Printf("[DEBUG] JWT signature verification successful\n")
-
-	// Extract and validate claims
-	claims, ok := parsedToken.Claims.(jwt.MapClaims)
-	if !ok {
-		fmt.Printf("[DEBUG] Failed to extract JWT claims\n")
-		return nil, fmt.Errorf("invalid JWT claims")
-	}
-
-	fmt.Printf("[DEBUG] JWT claims extracted successfully: %+v\n", claims)
-
-	// Validate issuer
-	iss, ok := claims["iss"].(string)
-	if !ok {
-		fmt.Printf("[DEBUG] Missing or invalid iss claim\n")
-		return nil, fmt.Errorf("missing or invalid iss claim")
+	iss, err := requireStringClaim(claims, "iss")
+	if err != nil {
+		return nil, err
 	}
 	fmt.Printf("[DEBUG] Issuer claim validated: %s\n", iss)
 
-	// Validate subject (should match client_id)
-	sub, ok := claims["sub"].(string)
-	if !ok {
-		fmt.Printf("[DEBUG] Missing or invalid sub claim\n")
-		return nil, fmt.Errorf("missing or invalid sub claim")
-	}
-	fmt.Printf("[DEBUG] Subject claim: %s (expected client_id: %s)\n", sub, v.clientID)
-
-	if sub != v.clientID {
-		fmt.Printf("[DEBUG] Subject mismatch: expected %s, got %s\n", v.clientID, sub)
-		return nil, fmt.Errorf("subject mismatch: expected %s, got %s", v.clientID, sub)
-	}
-	fmt.Printf("[DEBUG] Subject validation successful\n")
-
-	// Validate audience
-	aud, ok := claims["aud"]
-	if !ok {
-		fmt.Printf("[DEBUG] Missing aud claim\n")
-		return nil, fmt.Errorf("missing aud claim")
+	sub, err := v.requireMatchingSubject(claims)
+	if err != nil {
+		return nil, err
 	}
 
-	// aud can be string or []string
-	var audiences []string
-	switch v := aud.(type) {
-	case string:
-		audiences = []string{v}
-	case []interface{}:
-		for _, a := range v {
-			if audStr, ok := a.(string); ok {
-				audiences = append(audiences, audStr)
-			}
-		}
-	default:
-		fmt.Printf("[DEBUG] Invalid aud claim type: %T\n", v)
-		return nil, fmt.Errorf("invalid aud claim type")
+	audiences, err := parseAudienceClaim(claims)
+	if err != nil {
+		return nil, err
 	}
 	fmt.Printf("[DEBUG] Audience validation successful: %v\n", audiences)
 
-	// Validate expiration
-	if exp, ok := claims["exp"].(float64); ok {
-		expTime := time.Unix(int64(exp), 0)
-		fmt.Printf("[DEBUG] Expiration claim: %v (Unix: %d)\n", expTime, int64(exp))
-		if time.Now().Unix() > int64(exp) {
-			fmt.Printf("[DEBUG] Token has expired\n")
-			return nil, fmt.Errorf("token has expired")
-		}
-		fmt.Printf("[DEBUG] Expiration validation successful\n")
+	if err := validateExpNbfClaims(claims); err != nil {
+		return nil, err
 	}
 
-	// Validate not before
-	if nbf, ok := claims["nbf"].(float64); ok {
-		nbfTime := time.Unix(int64(nbf), 0)
-		fmt.Printf("[DEBUG] Not before claim: %v (Unix: %d)\n", nbfTime, int64(nbf))
-		if time.Now().Unix() < int64(nbf) {
-			fmt.Printf("[DEBUG] Token not yet valid\n")
-			return nil, fmt.Errorf("token not yet valid")
-		}
-		fmt.Printf("[DEBUG] Not before validation successful\n")
-	}
-
-	// Extract cnf claim for confirmation
 	cnf := claims["cnf"]
 	if cnf != nil {
 		fmt.Printf("[DEBUG] Confirmation claim found: %+v\n", cnf)
 	}
 
-	// Extract attestation-specific claims
-	attClaims := make(map[string]interface{})
+	attClaims := extractAttestationClaims(claims)
+	fmt.Printf("[DEBUG] Attestation claims extracted: %+v\n", attClaims)
 
-	// Extract known attestation claims from the payload
+	result := newAttestationResult(sub, iss, audiences, attClaims)
+	applyAttestationTrustLevel(result, attClaims)
+	if cnf != nil {
+		result.Confirmation = cnf
+		fmt.Printf("[DEBUG] Confirmation claim added to result\n")
+	}
+
+	fmt.Printf("[DEBUG] Attestation verification completed successfully\n")
+	fmt.Printf("[DEBUG] Final result: Valid=%t, ClientID=%s, Issuer=%s, TrustLevel=%s\n",
+		result.Valid, result.ClientID, result.Issuer, result.TrustLevel)
+
+	return result, nil
+}
+
+func parseVerifiedMapClaims(token string, keyFunc jwt.Keyfunc) (jwt.MapClaims, error) {
+	parsedToken, err := jwt.Parse(token, keyFunc)
+	if err != nil {
+		fmt.Printf("[DEBUG] JWT signature verification failed: %v\n", err)
+		return nil, fmt.Errorf("JWT verification failed: %w", err)
+	}
+	if !parsedToken.Valid {
+		fmt.Printf("[DEBUG] JWT token is not valid after parsing\n")
+		return nil, fmt.Errorf("invalid JWT token")
+	}
+	fmt.Printf("[DEBUG] JWT signature verification successful\n")
+
+	claims, ok := parsedToken.Claims.(jwt.MapClaims)
+	if !ok {
+		fmt.Printf("[DEBUG] Failed to extract JWT claims\n")
+		return nil, fmt.Errorf("invalid JWT claims")
+	}
+	fmt.Printf("[DEBUG] JWT claims extracted successfully: %+v\n", claims)
+	return claims, nil
+}
+
+func requireStringClaim(claims jwt.MapClaims, name string) (string, error) {
+	value, ok := claims[name].(string)
+	if !ok {
+		fmt.Printf("[DEBUG] Missing or invalid %s claim\n", name)
+		return "", fmt.Errorf("missing or invalid %s claim", name)
+	}
+	return value, nil
+}
+
+func (v *JWTVerifier) requireMatchingSubject(claims jwt.MapClaims) (string, error) {
+	sub, err := requireStringClaim(claims, "sub")
+	if err != nil {
+		return "", err
+	}
+	fmt.Printf("[DEBUG] Subject claim: %s (expected client_id: %s)\n", sub, v.clientID)
+	if sub != v.clientID {
+		fmt.Printf("[DEBUG] Subject mismatch: expected %s, got %s\n", v.clientID, sub)
+		return "", fmt.Errorf("subject mismatch: expected %s, got %s", v.clientID, sub)
+	}
+	fmt.Printf("[DEBUG] Subject validation successful\n")
+	return sub, nil
+}
+
+func parseAudienceClaim(claims jwt.MapClaims) ([]string, error) {
+	aud, ok := claims["aud"]
+	if !ok {
+		fmt.Printf("[DEBUG] Missing aud claim\n")
+		return nil, fmt.Errorf("missing aud claim")
+	}
+	switch typed := aud.(type) {
+	case string:
+		return []string{typed}, nil
+	case []interface{}:
+		audiences := make([]string, 0, len(typed))
+		for _, a := range typed {
+			if audStr, ok := a.(string); ok {
+				audiences = append(audiences, audStr)
+			}
+		}
+		return audiences, nil
+	default:
+		fmt.Printf("[DEBUG] Invalid aud claim type: %T\n", typed)
+		return nil, fmt.Errorf("invalid aud claim type")
+	}
+}
+
+func validateExpNbfClaims(claims jwt.MapClaims) error {
+	if exp, ok := claims["exp"].(float64); ok {
+		expTime := time.Unix(int64(exp), 0)
+		fmt.Printf("[DEBUG] Expiration claim: %v (Unix: %d)\n", expTime, int64(exp))
+		if time.Now().Unix() > int64(exp) {
+			fmt.Printf("[DEBUG] Token has expired\n")
+			return fmt.Errorf("token has expired")
+		}
+		fmt.Printf("[DEBUG] Expiration validation successful\n")
+	}
+	if nbf, ok := claims["nbf"].(float64); ok {
+		nbfTime := time.Unix(int64(nbf), 0)
+		fmt.Printf("[DEBUG] Not before claim: %v (Unix: %d)\n", nbfTime, int64(nbf))
+		if time.Now().Unix() < int64(nbf) {
+			fmt.Printf("[DEBUG] Token not yet valid\n")
+			return fmt.Errorf("token not yet valid")
+		}
+		fmt.Printf("[DEBUG] Not before validation successful\n")
+	}
+	return nil
+}
+
+func extractAttestationClaims(claims jwt.MapClaims) map[string]interface{} {
+	attClaims := make(map[string]interface{})
 	if hwBacked, ok := claims["hwbacked"].(bool); ok {
 		attClaims["att_hardware_backed"] = hwBacked
 	}
@@ -301,17 +340,16 @@ func (v *JWTVerifier) verifyJWTSignature(token string, keyFunc jwt.Keyfunc) (*At
 	if bioType, ok := claims["bio_type"].(string); ok {
 		attClaims["att_bio_type"] = bioType
 	}
-
-	// Also extract any claims that start with "att_" for backward compatibility
 	for key, value := range claims {
 		if strings.HasPrefix(key, "att_") {
 			attClaims[key] = value
 		}
 	}
+	return attClaims
+}
 
-	fmt.Printf("[DEBUG] Attestation claims extracted: %+v\n", attClaims)
-
-	result := &AttestationResult{
+func newAttestationResult(sub, iss string, audiences []string, attClaims map[string]interface{}) *AttestationResult {
+	return &AttestationResult{
 		Valid:      true,
 		ClientID:   sub,
 		Issuer:     iss,
@@ -322,30 +360,21 @@ func (v *JWTVerifier) verifyJWTSignature(token string, keyFunc jwt.Keyfunc) (*At
 		Claims:     attClaims,
 		TrustLevel: "high", // Default to high, but could be determined based on sec_level claim
 	}
+}
 
-	// Determine trust level based on sec_level claim
-	if secLevel, ok := attClaims["att_security_level"].(string); ok {
-		switch secLevel {
-		case "hardware":
-			result.TrustLevel = "high"
-		case "software":
-			result.TrustLevel = "medium"
-		default:
-			result.TrustLevel = "low"
-		}
+func applyAttestationTrustLevel(result *AttestationResult, attClaims map[string]interface{}) {
+	secLevel, ok := attClaims["att_security_level"].(string)
+	if !ok {
+		return
 	}
-
-	// Add confirmation if present
-	if cnf != nil {
-		result.Confirmation = cnf
-		fmt.Printf("[DEBUG] Confirmation claim added to result\n")
+	switch secLevel {
+	case "hardware":
+		result.TrustLevel = "high"
+	case "software":
+		result.TrustLevel = "medium"
+	default:
+		result.TrustLevel = "low"
 	}
-
-	fmt.Printf("[DEBUG] Attestation verification completed successfully\n")
-	fmt.Printf("[DEBUG] Final result: Valid=%t, ClientID=%s, Issuer=%s, TrustLevel=%s\n",
-		result.Valid, result.ClientID, result.Issuer, result.TrustLevel)
-
-	return result, nil
 }
 
 // parseCertificate parses a PEM-encoded certificate

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -71,36 +72,37 @@ func (rc *responseCapture) Write(data []byte) (int, error) {
 	return rc.body.Write(data)
 }
 
-// ServeHTTP handles token introspection requests (RFC 7662)
+// introspectionClientAuth is the RFC 7662 client authentication present on a request:
+// Basic authentication, body client credentials, or a JWT client assertion.
+type introspectionClientAuth struct {
+	hasBasic       bool
+	hasClientCreds bool
+	hasJWT         bool
+}
+
+func (a introspectionClientAuth) authenticated() bool {
+	return a.hasBasic || a.hasClientCreds || a.hasJWT
+}
+
+// ServeHTTP handles token introspection requests (RFC 7662).
 func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// Log the incoming request for debugging
 	h.Log.Debugf("🔍 Introspection request: Method=%s, Content-Type=%s", r.Method, r.Header.Get("Content-Type"))
 
-	// Ensure it's a POST request
 	if r.Method != "POST" {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Parse form data first to check for client credentials
 	if err := r.ParseForm(); err != nil {
 		h.Log.Errorf("❌ Error parsing form: %v", err)
 		http.Error(w, "Invalid request", http.StatusBadRequest)
 		return
 	}
 
-	// Debug: Log all form values
-	h.Log.Debugf("🔍 Form values: %v", r.Form)
-	for key, values := range r.Form {
-		h.Log.Debugf("🔍 Form[%s] = %v", key, values)
-	}
-
-	// RFC 7662 allows client authentication via:
-	// 1. Basic authentication in Authorization header
-	// 2. client_id and client_secret in request body
-	// 3. Other client authentication methods
+	h.logIntrospectionForm(r)
 
 	authHeader := r.Header.Get("Authorization")
 	clientID := r.FormValue("client_id")
@@ -109,183 +111,186 @@ func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	h.Log.Debugf("🔍 Introspection auth check: auth_header_present=%t, client_id_present=%t, client_secret_present=%t",
 		authHeader != "", clientID != "", clientSecret != "")
 
-	// Check if we have some form of client authentication
-	hasBasicAuth := authHeader != "" && strings.HasPrefix(authHeader, "Basic ")
-	hasClientCreds := clientID != "" || clientSecret != ""
-	hasJwtAssertion := r.FormValue("client_assertion_type") == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" && r.FormValue("client_assertion") != ""
-
-	if !hasBasicAuth && !hasClientCreds && !hasJwtAssertion {
+	auth := classifyIntrospectionAuth(r, authHeader, clientID, clientSecret)
+	if !auth.authenticated() {
 		h.Log.Errorf("❌ No client authentication provided for introspection")
 		http.Error(w, "Client authentication required for introspection", http.StatusUnauthorized)
 		return
 	}
 
-	h.Log.Debugf("🔍 Client authentication present for introspection (Basic: %t, Creds: %t, JWT: %t)", hasBasicAuth, hasClientCreds, hasJwtAssertion)
+	h.Log.Debugf("🔍 Client authentication present for introspection (Basic: %t, Creds: %t, JWT: %t)", auth.hasBasic, auth.hasClientCreds, auth.hasJWT)
 
-	// Extract client ID for privileged check (if not already set)
-	if clientID == "" {
-		if username, _, ok := r.BasicAuth(); ok {
-			clientID = username
-		}
-	}
+	clientID = clientIDFromBasicAuth(r, clientID)
+	h.notePrivilegedClient(clientID)
 
-	// Check if this is the privileged client that can introspect any token
-	if clientID != "" && h.Config.Security.PrivilegedClientID != "" && clientID == h.Config.Security.PrivilegedClientID {
-		h.Log.Debugf("🔍 Privileged client %s requesting introspection - allowing unrestricted access via Fosite", clientID)
-		// For privileged clients, let Fosite handle introspection normally
-		// The audience restrictions will be bypassed due to privileged status
-	}
-
-	// Log form values (but hide sensitive data)
 	token := r.FormValue("token")
 	tokenTypeHint := r.FormValue("token_type_hint")
 	h.Log.Debugf("🔍 Introspection details: token_present=%t, token_type_hint=%s", token != "", tokenTypeHint)
 
 	// Local proxy tokens issued by this AS (AARC-G052: iss MUST be this AS, not upstream IdP).
 	// remote_issuers (G052 AS2) are handled later after local lookup fails — do not conflate with UpstreamProvider.
-	if token != "" {
-		h.Log.Debugf("🔍 Checking if token is a local proxy token")
-
-		if h.AccessTokenToIssuerStateMap != nil {
-			if mappingJSON, exists := (*h.AccessTokenToIssuerStateMap)[token]; exists {
-				h.Log.Printf("✅ [INTROSPECT] Detected local proxy token in AccessTokenToIssuerStateMap")
-				var mapping map[string]interface{}
-				if err := json.Unmarshal([]byte(mappingJSON), &mapping); err != nil {
-					h.Log.Errorf("❌ [INTROSPECT] Failed to parse proxy token mapping: %v", err)
-					http.Error(w, "failed to parse proxy token mapping", http.StatusInternalServerError)
-					return
-				}
-				response := h.buildLocalProxyIntrospectionResponse(mapping, token)
-				w.Header().Set("Content-Type", "application/json;charset=UTF-8")
-				if err := json.NewEncoder(w).Encode(response); err != nil {
-					h.Log.Errorf("❌ [INTROSPECT] Failed to encode response: %v", err)
-				}
-				return
-			}
-		}
-
-		// Persistent upstream mappings identify our proxy tokens but Fosite remains the
-		// authoritative local introspector (client_id/exp/scope). Do not short-circuit to
-		// upstream AS introspection here — that would leak upstream iss (G052 gap).
-		if _, _, _, _, err := h.Storage.GetUpstreamTokenMapping(r.Context(), token); err == nil {
-			h.Log.Debugf("🔍 Token has upstream mapping; continuing with local Fosite introspection")
-		} else {
-			h.Log.Debugf("🔍 Token is not a local proxy token")
-		}
-	}
-
-	// Handle JWT client assertion authentication (RFC 7523 + attestation)
-	if hasJwtAssertion {
-		clientAssertionType := r.FormValue("client_assertion_type")
-		clientAssertion := r.FormValue("client_assertion")
-		if clientAssertion == "" {
-			h.Log.Errorf("❌ JWT assertion type present but client_assertion is empty")
-			http.Error(w, "invalid_client", http.StatusUnauthorized)
-			return
-		}
-
-		assertionPreview := clientAssertion
-		if len(assertionPreview) > 50 {
-			assertionPreview = assertionPreview[:50]
-		}
-		h.Log.Debugf("🔍 Processing JWT client assertion: %s...", assertionPreview)
-
-		extractedClientID := h.extractClientIDFromJWT(clientAssertion)
-		if extractedClientID != "" && h.AttestationManager != nil && h.AttestationManager.IsAttestationEnabled(extractedClientID) {
-			h.Log.Debugf("🔍 Client %s is configured for attestation - verifying attestation first", extractedClientID)
-			verifier, err := h.AttestationManager.GetVerifier(extractedClientID, "attest_jwt_client_auth")
-			if err != nil {
-				h.Log.Errorf("❌ Failed to get verifier for client %s: %v", extractedClientID, err)
-				http.Error(w, "invalid_client", http.StatusUnauthorized)
-				return
-			}
-			jwtVerifier, ok := verifier.(attestation.AttestationVerifier)
-			if !ok {
-				h.Log.Errorf("❌ Invalid JWT verifier type for client: %s", extractedClientID)
-				http.Error(w, "invalid_client", http.StatusUnauthorized)
-				return
-			}
-			result, err := jwtVerifier.VerifyAttestation(clientAssertion)
-			if err != nil || result == nil || !result.Valid {
-				h.Log.Errorf("❌ Attestation verification failed: %v", err)
-				http.Error(w, "invalid_client", http.StatusUnauthorized)
-				return
-			}
-			if h.AssertionVerifier != nil && !attestationAudienceOK(result.Audiences, h.AssertionVerifier.AcceptedAudiences) {
-				h.Log.Errorf("❌ Attestation audience does not match this authorization server")
-				http.Error(w, "invalid_client", http.StatusUnauthorized)
-				return
-			}
-			h.Log.Debugf("✅ Attestation verified for client: %s", extractedClientID)
-			attestation.WithAttestationResult(r.Context(), result)
-			h.handlePrivilegedIntrospectionWithAttestation(w, r, extractedClientID)
-			return
-		}
-
-		if h.AssertionVerifier == nil {
-			h.Log.Errorf("❌ JWT client assertion verifier is not configured")
-			http.Error(w, "invalid_client", http.StatusUnauthorized)
-			return
-		}
-		client, err := h.AssertionVerifier.Authenticate(r.Context(), clientAssertionType, clientAssertion, r.FormValue("client_id"))
-		if err != nil {
-			h.Log.Errorf("❌ RFC 7523 client assertion verification failed: %v", err)
-			http.Error(w, "invalid_client", http.StatusUnauthorized)
-			return
-		}
-		h.Log.Debugf("✅ RFC 7523 client assertion verified for client: %s", client.GetID())
-		h.handleLocalIntrospectionWithCredentials(w, r, client.GetID())
+	if h.serveLocalProxyToken(w, r, token) {
 		return
 	}
 
-	// Extract client ID for privileged check
-	if clientID == "" {
-		if username, _, ok := r.BasicAuth(); ok {
-			clientID = username
-		}
+	if auth.hasJWT {
+		h.serveJWTAssertionIntrospection(w, r)
+		return
 	}
 
-	// Check if this is the privileged client that can introspect any token
+	clientID = clientIDFromBasicAuth(r, clientID)
+	h.notePrivilegedClient(clientID)
+
+	h.serveFositeIntrospection(w, r, ctx, token, tokenTypeHint)
+}
+
+func (h *IntrospectionHandler) logIntrospectionForm(r *http.Request) {
+	h.Log.Debugf("🔍 Form values: %v", r.Form)
+	for key, values := range r.Form {
+		h.Log.Debugf("🔍 Form[%s] = %v", key, values)
+	}
+}
+
+func classifyIntrospectionAuth(r *http.Request, authHeader, clientID, clientSecret string) introspectionClientAuth {
+	return introspectionClientAuth{
+		hasBasic:       authHeader != "" && strings.HasPrefix(authHeader, "Basic "),
+		hasClientCreds: clientID != "" || clientSecret != "",
+		hasJWT:         r.FormValue("client_assertion_type") == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" && r.FormValue("client_assertion") != "",
+	}
+}
+
+func clientIDFromBasicAuth(r *http.Request, clientID string) string {
+	if clientID != "" {
+		return clientID
+	}
+	if username, _, ok := r.BasicAuth(); ok {
+		return username
+	}
+	return clientID
+}
+
+// notePrivilegedClient logs when the configured privileged client is calling.
+// Fosite still performs the introspection; audience restrictions are bypassed for that client.
+func (h *IntrospectionHandler) notePrivilegedClient(clientID string) {
 	if clientID != "" && h.Config.Security.PrivilegedClientID != "" && clientID == h.Config.Security.PrivilegedClientID {
 		h.Log.Debugf("🔍 Privileged client %s requesting introspection - allowing unrestricted access via Fosite", clientID)
-		// For privileged clients, let Fosite handle introspection normally
-		// The audience restrictions will be bypassed due to privileged status
+	}
+}
+
+// serveLocalProxyToken writes the introspection response for a token minted by this AS in proxy mode.
+// It returns true when that response was written. Persistent upstream mappings are logged and left
+// for Fosite, which remains the authoritative local introspector (client_id/exp/scope).
+func (h *IntrospectionHandler) serveLocalProxyToken(w http.ResponseWriter, r *http.Request, token string) bool {
+	if token == "" {
+		return false
+	}
+	h.Log.Debugf("🔍 Checking if token is a local proxy token")
+
+	if h.AccessTokenToIssuerStateMap != nil {
+		if mappingJSON, exists := (*h.AccessTokenToIssuerStateMap)[token]; exists {
+			h.Log.Printf("✅ [INTROSPECT] Detected local proxy token in AccessTokenToIssuerStateMap")
+			var mapping map[string]interface{}
+			if err := json.Unmarshal([]byte(mappingJSON), &mapping); err != nil {
+				h.Log.Errorf("❌ [INTROSPECT] Failed to parse proxy token mapping: %v", err)
+				http.Error(w, "failed to parse proxy token mapping", http.StatusInternalServerError)
+				return true
+			}
+			response := h.buildLocalProxyIntrospectionResponse(mapping, token)
+			w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+			if err := json.NewEncoder(w).Encode(response); err != nil {
+				h.Log.Errorf("❌ [INTROSPECT] Failed to encode response: %v", err)
+			}
+			return true
+		}
 	}
 
-	// Create the introspection request
+	// Do not short-circuit to upstream AS introspection here — that would leak upstream iss (G052 gap).
+	if _, _, _, _, err := h.Storage.GetUpstreamTokenMapping(r.Context(), token); err == nil {
+		h.Log.Debugf("🔍 Token has upstream mapping; continuing with local Fosite introspection")
+	} else {
+		h.Log.Debugf("🔍 Token is not a local proxy token")
+	}
+	return false
+}
+
+// serveJWTAssertionIntrospection authenticates the caller with an RFC 7523 client assertion,
+// optionally verifying attestation before privileged introspection.
+func (h *IntrospectionHandler) serveJWTAssertionIntrospection(w http.ResponseWriter, r *http.Request) {
+	clientAssertionType := r.FormValue("client_assertion_type")
+	clientAssertion := r.FormValue("client_assertion")
+	if clientAssertion == "" {
+		h.Log.Errorf("❌ JWT assertion type present but client_assertion is empty")
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+
+	assertionPreview := clientAssertion
+	if len(assertionPreview) > 50 {
+		assertionPreview = assertionPreview[:50]
+	}
+	h.Log.Debugf("🔍 Processing JWT client assertion: %s...", assertionPreview)
+
+	extractedClientID := h.extractClientIDFromJWT(clientAssertion)
+	if extractedClientID != "" && h.AttestationManager != nil && h.AttestationManager.IsAttestationEnabled(extractedClientID) {
+		h.serveAttestedClientIntrospection(w, r, extractedClientID, clientAssertion)
+		return
+	}
+
+	if h.AssertionVerifier == nil {
+		h.Log.Errorf("❌ JWT client assertion verifier is not configured")
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+	client, err := h.AssertionVerifier.Authenticate(r.Context(), clientAssertionType, clientAssertion, r.FormValue("client_id"))
+	if err != nil {
+		h.Log.Errorf("❌ RFC 7523 client assertion verification failed: %v", err)
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+	h.Log.Debugf("✅ RFC 7523 client assertion verified for client: %s", client.GetID())
+	h.handleLocalIntrospectionWithCredentials(w, r, client.GetID())
+}
+
+func (h *IntrospectionHandler) serveAttestedClientIntrospection(w http.ResponseWriter, r *http.Request, extractedClientID, clientAssertion string) {
+	h.Log.Debugf("🔍 Client %s is configured for attestation - verifying attestation first", extractedClientID)
+	verifier, err := h.AttestationManager.GetVerifier(extractedClientID, "attest_jwt_client_auth")
+	if err != nil {
+		h.Log.Errorf("❌ Failed to get verifier for client %s: %v", extractedClientID, err)
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+	jwtVerifier, ok := verifier.(attestation.AttestationVerifier)
+	if !ok {
+		h.Log.Errorf("❌ Invalid JWT verifier type for client: %s", extractedClientID)
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+	result, err := jwtVerifier.VerifyAttestation(clientAssertion)
+	if err != nil || result == nil || !result.Valid {
+		h.Log.Errorf("❌ Attestation verification failed: %v", err)
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+	if h.AssertionVerifier != nil && !attestationAudienceOK(result.Audiences, h.AssertionVerifier.AcceptedAudiences) {
+		h.Log.Errorf("❌ Attestation audience does not match this authorization server")
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+	h.Log.Debugf("✅ Attestation verified for client: %s", extractedClientID)
+	attestation.WithAttestationResult(r.Context(), result)
+	h.handlePrivilegedIntrospectionWithAttestation(w, r, extractedClientID)
+}
+
+func (h *IntrospectionHandler) serveFositeIntrospection(w http.ResponseWriter, r *http.Request, ctx context.Context, token, tokenTypeHint string) {
 	ir, err := h.OAuth2Provider.NewIntrospectionRequest(ctx, r, newSession())
 	if err != nil {
-		h.Log.Errorf("❌ Error creating introspection request: %v", err)
-
-		errName := err.Error()
-		if rfcErr, ok := err.(*fosite.RFC6749Error); ok {
-			errName = rfcErr.ErrorField
-		}
-		switch errName {
-		case "request_unauthorized", fosite.ErrRequestUnauthorized.ErrorField:
-			h.Log.Errorf("❌ Client authentication failed for introspection")
-			h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
-			return
-		case "invalid_request":
-			h.Log.Errorf("❌ Invalid introspection request format")
-			h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
-			return
-		default:
-			h.Log.Errorf("❌ Introspection error details: %v", err)
-			// Token unknown locally — try AARC-G052 remote issuer routing.
-			if h.tryG052ProxiedIntrospection(w, r, token, tokenTypeHint) {
-				return
-			}
-			h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
-			return
-		}
+		h.writeIntrospectionRequestError(ctx, w, r, err, token, tokenTypeHint)
+		return
 	}
 
-	// Capture the response to add issuer_state
 	capture := newResponseCapture(w)
 	h.OAuth2Provider.WriteIntrospectionResponse(ctx, capture, ir)
 
-	// Parse the JSON response
 	var response map[string]interface{}
 	if err := json.Unmarshal(capture.body.Bytes(), &response); err != nil {
 		h.Log.Errorf("❌ Error parsing introspection response: %v", err)
@@ -294,120 +299,176 @@ func (h *IntrospectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Local miss (active=false) → G052 remote / inactive
-	if active, ok := response["active"].(bool); !ok || !active {
+	active, activeOK := response["active"].(bool)
+	if !activeOK || !active {
 		if h.tryG052ProxiedIntrospection(w, r, token, tokenTypeHint) {
 			return
 		}
 	}
 
-	// Debug: Log all response keys and values
 	h.Log.Debugf("🔍 Main Introspection Response Keys: %v", getMapKeysInterface(response))
 	for key, value := range response {
 		h.Log.Debugf("🔍 Main Response [%s]: %v", key, value)
 	}
 
-	// Add issuer_state if the token is active
-	if active, ok := response["active"].(bool); ok && active {
-		// issuer_state and attestation info are now automatically included by Fosite
-		// from the token claims that were stored during token creation
+	if activeOK && active {
+		// issuer_state and attestation info are included by Fosite from claims stored at token creation.
 		h.Log.Debugf("🔍 Token is active, checking for stored claims")
-
-		// RFC 9449: include cnf.jkt for DPoP-bound tokens
-		if resp, ok := ir.(*fosite.IntrospectionResponse); ok && resp.AccessRequester != nil {
-			if jkt := getDPoPJKTFromSession(resp.AccessRequester.GetSession()); jkt != "" {
-				response["cnf"] = dpop.ConfirmationClaim(jkt)
-				response["token_type"] = dpop.TokenType
-				h.Log.Debugf("🔍 Added DPoP cnf.jkt to introspection response")
-			}
-		}
-
-		// If audience is not included in the response, try to get it from the client
-		if _, hasAud := response["aud"]; !hasAud {
-			if resp, ok := ir.(*fosite.IntrospectionResponse); ok {
-				if accessRequester := resp.AccessRequester; accessRequester != nil {
-					if client := accessRequester.GetClient(); client != nil {
-						if defaultClient, ok := client.(*fosite.DefaultClient); ok {
-							if len(defaultClient.Audience) > 0 {
-								response["aud"] = defaultClient.Audience
-								h.Log.Debugf("🔍 Added audience from client to introspection response: %v", defaultClient.Audience)
-							}
-						}
-					}
-				}
-			}
-		}
-
-		// Add scope to the response if not present
-		if _, hasScope := response["scope"]; !hasScope {
-			if resp, ok := ir.(*fosite.IntrospectionResponse); ok {
-				h.Log.Debugf("🔍 IntrospectionResponse type assertion successful")
-				if accessRequester := resp.AccessRequester; accessRequester != nil {
-					h.Log.Debugf("🔍 AccessRequester is not nil")
-					scopes := accessRequester.GetGrantedScopes()
-					h.Log.Debugf("🔍 GetGrantedScopes returned: %v", scopes)
-					if len(scopes) > 0 {
-						response["scope"] = strings.Join(scopes, " ")
-						h.Log.Debugf("🔍 Added scope to introspection response: %v", scopes)
-					} else {
-						h.Log.Debugf("🔍 No scopes returned from GetGrantedScopes, checking session Extra")
-						// Check if scopes are stored in the session's Extra field
-						if session := accessRequester.GetSession(); session != nil {
-							if ds, ok := session.(*openid.DefaultSession); ok && ds.Claims != nil && ds.Claims.Extra != nil {
-								if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]interface{}); ok {
-									var scopeStrings []string
-									for _, scope := range grantedScopes {
-										if scopeStr, ok := scope.(string); ok {
-											scopeStrings = append(scopeStrings, scopeStr)
-										}
-									}
-									if len(scopeStrings) > 0 {
-										response["scope"] = strings.Join(scopeStrings, " ")
-										h.Log.Debugf("🔍 Added scope from session Extra to introspection response: %v", scopeStrings)
-									}
-								} else if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]string); ok {
-									if len(grantedScopes) > 0 {
-										response["scope"] = strings.Join(grantedScopes, " ")
-										h.Log.Debugf("🔍 Added scope from session Extra to introspection response: %v", grantedScopes)
-									}
-								}
-							}
-						}
-					}
-				} else {
-					h.Log.Debugf("🔍 AccessRequester is nil")
-				}
-			} else {
-				h.Log.Debugf("🔍 IntrospectionResponse type assertion failed")
-			}
-		}
+		h.addDPoPConfirmation(response, ir)
+		h.addAudienceFromClient(response, ir)
+		h.addScopeIfMissing(response, ir)
 	}
 
-	// Add issuer_state from map if not present in response
-	if _, hasIssuerState := response["issuer_state"]; !hasIssuerState {
-		if h.AccessTokenToIssuerStateMap != nil {
-			if issuerState, exists := (*h.AccessTokenToIssuerStateMap)[token]; exists {
-				response["issuer_state"] = issuerState
-				h.Log.Debugf("🔍 Added issuer_state from map to introspection response: %s", issuerState)
-			} else {
-				h.Log.Debugf("🔍 No issuer_state found in map for token")
-			}
-		}
-	}
+	h.addIssuerStateFromMap(response, token)
 
 	// This AS is the issuer for locally minted / proxy tokens.
 	h.forceLocalIssuer(response)
 
 	// Attach configured user entitlements (AARC-G069) when present.
-	if active, ok := response["active"].(bool); ok && active {
+	if activeOK && active {
 		h.attachUserEntitlements(response, ir)
 	}
 
 	h.Log.Debugf("Response response: %v", response)
 
-	// Write the modified response
 	w.Header().Set("Content-Type", "application/json;charset=UTF-8")
 	w.WriteHeader(capture.statusCode)
 	json.NewEncoder(w).Encode(response)
+}
+
+func (h *IntrospectionHandler) writeIntrospectionRequestError(ctx context.Context, w http.ResponseWriter, r *http.Request, err error, token, tokenTypeHint string) {
+	h.Log.Errorf("❌ Error creating introspection request: %v", err)
+
+	errName := err.Error()
+	if rfcErr, ok := err.(*fosite.RFC6749Error); ok {
+		errName = rfcErr.ErrorField
+	}
+	switch errName {
+	case "request_unauthorized", fosite.ErrRequestUnauthorized.ErrorField:
+		h.Log.Errorf("❌ Client authentication failed for introspection")
+		h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
+	case "invalid_request":
+		h.Log.Errorf("❌ Invalid introspection request format")
+		h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
+	default:
+		h.Log.Errorf("❌ Introspection error details: %v", err)
+		// Token unknown locally — try AARC-G052 remote issuer routing.
+		if h.tryG052ProxiedIntrospection(w, r, token, tokenTypeHint) {
+			return
+		}
+		h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
+	}
+}
+
+// addDPoPConfirmation adds RFC 9449 cnf.jkt for DPoP-bound tokens.
+func (h *IntrospectionHandler) addDPoPConfirmation(response map[string]interface{}, ir fosite.IntrospectionResponder) {
+	resp, ok := ir.(*fosite.IntrospectionResponse)
+	if !ok || resp.AccessRequester == nil {
+		return
+	}
+	jkt := GetDPoPJKTFromSession(resp.AccessRequester.GetSession())
+	if jkt == "" {
+		return
+	}
+	response["cnf"] = dpop.ConfirmationClaim(jkt)
+	response["token_type"] = dpop.TokenType
+	h.Log.Debugf("🔍 Added DPoP cnf.jkt to introspection response")
+}
+
+func (h *IntrospectionHandler) addAudienceFromClient(response map[string]interface{}, ir fosite.IntrospectionResponder) {
+	if _, hasAud := response["aud"]; hasAud {
+		return
+	}
+	resp, ok := ir.(*fosite.IntrospectionResponse)
+	if !ok || resp.AccessRequester == nil {
+		return
+	}
+	client := resp.AccessRequester.GetClient()
+	if client == nil {
+		return
+	}
+	defaultClient, ok := client.(*fosite.DefaultClient)
+	if !ok || len(defaultClient.Audience) == 0 {
+		return
+	}
+	response["aud"] = defaultClient.Audience
+	h.Log.Debugf("🔍 Added audience from client to introspection response: %v", defaultClient.Audience)
+}
+
+func (h *IntrospectionHandler) addScopeIfMissing(response map[string]interface{}, ir fosite.IntrospectionResponder) {
+	if _, hasScope := response["scope"]; hasScope {
+		return
+	}
+	resp, ok := ir.(*fosite.IntrospectionResponse)
+	if !ok {
+		h.Log.Debugf("🔍 IntrospectionResponse type assertion failed")
+		return
+	}
+	h.Log.Debugf("🔍 IntrospectionResponse type assertion successful")
+	if resp.AccessRequester == nil {
+		h.Log.Debugf("🔍 AccessRequester is nil")
+		return
+	}
+	h.Log.Debugf("🔍 AccessRequester is not nil")
+	scopes := resp.AccessRequester.GetGrantedScopes()
+	h.Log.Debugf("🔍 GetGrantedScopes returned: %v", scopes)
+	if len(scopes) > 0 {
+		response["scope"] = strings.Join(scopes, " ")
+		h.Log.Debugf("🔍 Added scope to introspection response: %v", scopes)
+		return
+	}
+	h.Log.Debugf("🔍 No scopes returned from GetGrantedScopes, checking session Extra")
+	h.applyScopesFromSessionExtra(response, resp.AccessRequester.GetSession())
+}
+
+func (h *IntrospectionHandler) applyScopesFromSessionExtra(response map[string]interface{}, session fosite.Session) {
+	if session == nil {
+		return
+	}
+	ds, ok := session.(*openid.DefaultSession)
+	if !ok || ds.Claims == nil || ds.Claims.Extra == nil {
+		return
+	}
+	if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]interface{}); ok {
+		h.applyInterfaceScopes(response, grantedScopes)
+		return
+	}
+	if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]string); ok && len(grantedScopes) > 0 {
+		response["scope"] = strings.Join(grantedScopes, " ")
+		h.Log.Debugf("🔍 Added scope from session Extra to introspection response: %v", grantedScopes)
+	}
+}
+
+func (h *IntrospectionHandler) applyInterfaceScopes(response map[string]interface{}, grantedScopes []interface{}) {
+	var scopeStrings []string
+	for _, scope := range grantedScopes {
+		scopeStr, ok := scope.(string)
+		if !ok {
+			continue
+		}
+		scopeStrings = append(scopeStrings, scopeStr)
+	}
+	if len(scopeStrings) == 0 {
+		return
+	}
+	response["scope"] = strings.Join(scopeStrings, " ")
+	h.Log.Debugf("🔍 Added scope from session Extra to introspection response: %v", scopeStrings)
+}
+
+func (h *IntrospectionHandler) addIssuerStateFromMap(response map[string]interface{}, token string) {
+	if _, hasIssuerState := response["issuer_state"]; hasIssuerState {
+		return
+	}
+	if h.AccessTokenToIssuerStateMap == nil {
+		return
+	}
+	issuerState, exists := (*h.AccessTokenToIssuerStateMap)[token]
+	if !exists {
+		h.Log.Debugf("🔍 No issuer_state found in map for token")
+		return
+	}
+	response["issuer_state"] = issuerState
+	h.Log.Debugf("🔍 Added issuer_state from map to introspection response: %s", issuerState)
 }
 
 // attachUserEntitlements copies UserConfig.Entitlements onto an active introspection response.
@@ -418,6 +479,15 @@ func (h *IntrospectionHandler) attachUserEntitlements(response map[string]interf
 	if _, has := response["entitlements"]; has {
 		return
 	}
+	for _, key := range entitlementLookupCandidates(response, ir) {
+		if ents := h.entitlementsForUserKey(key); len(ents) > 0 {
+			response["entitlements"] = ents
+			return
+		}
+	}
+}
+
+func entitlementLookupCandidates(response map[string]interface{}, ir fosite.IntrospectionResponder) []string {
 	candidates := make([]string, 0, 3)
 	if sub, ok := response["sub"].(string); ok && sub != "" {
 		candidates = append(candidates, sub)
@@ -425,487 +495,28 @@ func (h *IntrospectionHandler) attachUserEntitlements(response map[string]interf
 	if username, ok := response["username"].(string); ok && username != "" {
 		candidates = append(candidates, username)
 	}
-	if resp, ok := ir.(*fosite.IntrospectionResponse); ok && resp.AccessRequester != nil {
-		if session := resp.AccessRequester.GetSession(); session != nil {
-			if sub := session.GetSubject(); sub != "" {
-				candidates = append(candidates, sub)
-			}
-		}
+	resp, ok := ir.(*fosite.IntrospectionResponse)
+	if !ok || resp.AccessRequester == nil {
+		return candidates
 	}
-	for _, key := range candidates {
-		if user, found := h.Config.GetUserByID(key); found && len(user.Entitlements) > 0 {
-			response["entitlements"] = append([]string(nil), user.Entitlements...)
-			return
-		}
-		if user, found := h.Config.GetUserByUsername(key); found && len(user.Entitlements) > 0 {
-			response["entitlements"] = append([]string(nil), user.Entitlements...)
-			return
-		}
+	session := resp.AccessRequester.GetSession()
+	if session == nil {
+		return candidates
 	}
+	if sub := session.GetSubject(); sub != "" {
+		candidates = append(candidates, sub)
+	}
+	return candidates
 }
 
-// handlePrivilegedIntrospectionWithAttestation performs introspection using the privileged client
-// after attestation has been verified
-func (h *IntrospectionHandler) handlePrivilegedIntrospectionWithAttestation(w http.ResponseWriter, r *http.Request, attestedClientID string) {
-	tokenValue := r.FormValue("token")
-	if tokenValue == "" {
-		h.Log.Errorf("❌ No token provided for privileged introspection")
-		http.Error(w, "invalid_request: missing token", http.StatusBadRequest)
-		return
+func (h *IntrospectionHandler) entitlementsForUserKey(key string) []string {
+	if user, found := h.Config.GetUserByID(key); found && len(user.Entitlements) > 0 {
+		return append([]string(nil), user.Entitlements...)
 	}
-
-	h.Log.Debugf("🔄 Creating privileged introspection request for attested client: %s", attestedClientID)
-
-	// Debug: Decode and log token claims
-	if tokenValue != "" {
-		h.logTokenClaims(tokenValue)
+	if user, found := h.Config.GetUserByUsername(key); found && len(user.Entitlements) > 0 {
+		return append([]string(nil), user.Entitlements...)
 	}
-
-	// Create a new request for local introspection
-	localForm := make(url.Values)
-	localForm.Set("token", tokenValue)
-	if tokenTypeHint := r.FormValue("token_type_hint"); tokenTypeHint != "" {
-		localForm.Set("token_type_hint", tokenTypeHint)
-	}
-
-	localReq, err := http.NewRequest("POST", "http://localhost:8080/introspect", strings.NewReader(localForm.Encode()))
-	if err != nil {
-		h.Log.Errorf("❌ Failed to create privileged introspection request: %v", err)
-		http.Error(w, "failed to create privileged introspection request", http.StatusInternalServerError)
-		return
-	}
-	// Copy the context from the original request to preserve attestation information
-	localReq = localReq.WithContext(r.Context())
-	localReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	localReq.PostForm = localForm
-
-	// Use privileged client credentials for authentication
-	privilegedClientID := h.Config.Security.PrivilegedClientID
-	if privilegedClientID == "" {
-		h.Log.Errorf("❌ No privileged client configured")
-		http.Error(w, "server configuration error", http.StatusInternalServerError)
-		return
-	}
-
-	privilegedClientSecret, exists := h.PrivilegedClientSecrets[privilegedClientID]
-	if !exists {
-		h.Log.Errorf("❌ Privileged client secret not found for client: %s", privilegedClientID)
-		http.Error(w, "server configuration error", http.StatusInternalServerError)
-		return
-	}
-
-	localReq.SetBasicAuth(privilegedClientID, privilegedClientSecret)
-	h.Log.Debugf("✅ Using privileged client %s for introspection", privilegedClientID)
-
-	// Create the introspection request using Fosite directly
-	ctx := localReq.Context()
-
-	ir, err := h.OAuth2Provider.NewIntrospectionRequest(ctx, localReq, newSession())
-	if err != nil {
-		h.Log.Errorf("❌ Error creating privileged introspection request: %v", err)
-		h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
-		return
-	}
-
-	// Debug: Log extra claims from the introspection session
-	if resp, ok := ir.(*fosite.IntrospectionResponse); ok {
-		session := resp.AccessRequester.GetSession()
-		if ds, ok := session.(*openid.DefaultSession); ok {
-			h.Log.Debugf("🔍 Privileged Introspection Session Subject: '%s'", ds.GetSubject())
-			if ds.Claims != nil {
-				h.Log.Debugf("🔍 Privileged Introspection Session Extra Claims: %+v", ds.Claims.Extra)
-				for key, value := range ds.Claims.Extra {
-					h.Log.Debugf("🔍 Privileged Introspection Session Extra Claim [%s]: %v", key, value)
-				}
-			} else {
-				h.Log.Debugf("🔍 Privileged Introspection Session has no Claims")
-			}
-		}
-	}
-
-	// Capture the response to add issuer_state and attestation
-	capture := newResponseCapture(w)
-	h.OAuth2Provider.WriteIntrospectionResponse(ctx, capture, ir)
-
-	// Parse the JSON response
-	var response map[string]interface{}
-	if err := json.Unmarshal(capture.body.Bytes(), &response); err != nil {
-		h.Log.Errorf("❌ Error parsing privileged introspection response: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Debug: Log all response keys and values
-	h.Log.Debugf("🔍 Privileged Introspection Response Keys: %v", getMapKeysInterface(response))
-	for key, value := range response {
-		h.Log.Debugf("🔍 Privileged Response [%s]: %v", key, value)
-	}
-
-	// Add issuer_state if the token is active
-	if active, ok := response["active"].(bool); ok && active {
-		h.Log.Debugf("🔍 Token is active, checking for issuer_state and attestation")
-
-		// Add attested client information to the response
-		response["attested_client_id"] = attestedClientID
-		h.Log.Debugf("🔍 Added attested client ID to response: %s", attestedClientID)
-
-		// Manually add extra claims from the introspection session
-		if resp, ok := ir.(*fosite.IntrospectionResponse); ok {
-			session := resp.AccessRequester.GetSession()
-			if ds, ok := session.(*openid.DefaultSession); ok && ds.Claims != nil && ds.Claims.Extra != nil {
-				for key, value := range ds.Claims.Extra {
-					response[key] = value
-					h.Log.Debugf("🔍 Added extra claim to privileged response [%s]: %v", key, value)
-				}
-			}
-
-			// Add scope to the response if not present
-			if _, hasScope := response["scope"]; !hasScope {
-				if accessRequester := resp.AccessRequester; accessRequester != nil {
-					h.Log.Debugf("🔍 Privileged AccessRequester is not nil")
-					scopes := accessRequester.GetGrantedScopes()
-					h.Log.Debugf("🔍 Privileged GetGrantedScopes returned: %v", scopes)
-					if len(scopes) > 0 {
-						response["scope"] = strings.Join(scopes, " ")
-						h.Log.Debugf("🔍 Added scope to privileged introspection response: %v", scopes)
-					} else {
-						h.Log.Debugf("🔍 Privileged No scopes returned from GetGrantedScopes, checking session Extra")
-						// Check if scopes are stored in the session's Extra field
-						if session := resp.AccessRequester.GetSession(); session != nil {
-							if ds, ok := session.(*openid.DefaultSession); ok && ds.Claims != nil && ds.Claims.Extra != nil {
-								if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]interface{}); ok {
-									var scopeStrings []string
-									for _, scope := range grantedScopes {
-										if scopeStr, ok := scope.(string); ok {
-											scopeStrings = append(scopeStrings, scopeStr)
-										}
-									}
-									if len(scopeStrings) > 0 {
-										response["scope"] = strings.Join(scopeStrings, " ")
-										h.Log.Debugf("🔍 Added scope from session Extra to privileged introspection response: %v", scopeStrings)
-									}
-								} else if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]string); ok {
-									if len(grantedScopes) > 0 {
-										response["scope"] = strings.Join(grantedScopes, " ")
-										h.Log.Debugf("🔍 Added scope from session Extra to privileged introspection response: %v", grantedScopes)
-									}
-								}
-							}
-						}
-					}
-				} else {
-					h.Log.Debugf("🔍 Privileged AccessRequester is nil")
-				}
-			}
-		}
-
-		h.Log.Debugf("✅ Attestation and issuer_state info added from privileged introspection session")
-	} else {
-		h.Log.Errorf("⚠️ Token is not active (active=%t, ok=%t)", active, ok)
-	}
-
-	h.Log.Debugf("🔍 Final privileged response before encoding: %+v", response)
-
-	// Write the modified response
-	w.Header().Set("Content-Type", "application/json;charset=UTF-8")
-	w.WriteHeader(capture.statusCode)
-	json.NewEncoder(w).Encode(response)
-}
-
-// handleLocalIntrospectionWithCredentials creates a local introspection request with client credentials
-// This applies the same trick as the token handler: bridge JWT authentication to standard OAuth2 flow
-func (h *IntrospectionHandler) handleLocalIntrospectionWithCredentials(w http.ResponseWriter, r *http.Request, clientID string) {
-	tokenValue := r.FormValue("token")
-	if tokenValue == "" {
-		h.Log.Errorf("❌ No token provided for local introspection")
-		http.Error(w, "invalid_request: missing token", http.StatusBadRequest)
-		return
-	}
-
-	h.Log.Debugf("🔄 Creating local introspection request for JWT-authenticated client: %s", clientID)
-
-	// Debug: Decode and log token claims
-	if tokenValue != "" {
-		h.logTokenClaims(tokenValue)
-	}
-
-	// Create a new request for local introspection instead of modifying the original
-	localForm := make(url.Values)
-	localForm.Set("token", tokenValue)
-	if tokenTypeHint := r.FormValue("token_type_hint"); tokenTypeHint != "" {
-		localForm.Set("token_type_hint", tokenTypeHint)
-	}
-
-	localReq, err := http.NewRequest("POST", "http://localhost:8080/introspect", strings.NewReader(localForm.Encode()))
-	if err != nil {
-		h.Log.Errorf("❌ Failed to create local introspection request: %v", err)
-		http.Error(w, "failed to create local introspection request", http.StatusInternalServerError)
-		return
-	}
-	// Copy the context from the original request to preserve attestation information
-	localReq = localReq.WithContext(r.Context())
-	localReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	localReq.PostForm = localForm
-
-	// Set basic auth with the attested client's credentials
-	// This assumes the client has stored credentials (like in the token handler)
-	if secret, ok := GetClientSecret(r.Context(), clientID, h.Storage, h.SecretManager); ok {
-		localReq.SetBasicAuth(clientID, secret)
-		h.Log.Debugf("✅ Used stored credentials for basic auth in local introspection")
-	} else {
-		h.Log.Errorf("❌ No stored credentials found for client: %s", clientID)
-		// For clients without stored secrets, we could create a temporary client
-		// or fall back to manual introspection
-		h.handleManualIntrospection(w, r, clientID)
-		return
-	}
-
-	// Create the introspection request using Fosite directly
-	ctx := localReq.Context()
-
-	ir, err := h.OAuth2Provider.NewIntrospectionRequest(ctx, localReq, newSession())
-	if err != nil {
-		h.Log.Errorf("❌ Error creating local introspection request: %v", err)
-		h.OAuth2Provider.WriteIntrospectionError(ctx, w, err)
-		return
-	}
-
-	// Debug: Log extra claims from the introspection session
-	if resp, ok := ir.(*fosite.IntrospectionResponse); ok {
-		session := resp.AccessRequester.GetSession()
-		if ds, ok := session.(*openid.DefaultSession); ok {
-			h.Log.Debugf("🔍 Introspection Session Subject: '%s'", ds.GetSubject())
-			if ds.Claims != nil {
-				h.Log.Debugf("🔍 Introspection Session Extra Claims: %+v", ds.Claims.Extra)
-				for key, value := range ds.Claims.Extra {
-					h.Log.Debugf("🔍 Introspection Session Extra Claim [%s]: %v", key, value)
-				}
-			} else {
-				h.Log.Debugf("🔍 Introspection Session has no Claims")
-			}
-		}
-	}
-
-	// Capture the response to add issuer_state and attestation
-	capture := newResponseCapture(w)
-	h.OAuth2Provider.WriteIntrospectionResponse(ctx, capture, ir)
-
-	// Parse the JSON response
-	var response map[string]interface{}
-	if err := json.Unmarshal(capture.body.Bytes(), &response); err != nil {
-		h.Log.Errorf("❌ Error parsing local introspection response: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Debug: Log all response keys and values
-	h.Log.Debugf("🔍 Introspection Response Keys: %v", getMapKeysInterface(response))
-	for key, value := range response {
-		h.Log.Debugf("🔍 Response [%s]: %v", key, value)
-	}
-
-	// Add issuer_state if the token is active
-	if active, ok := response["active"].(bool); ok && active {
-		h.Log.Debugf("🔍 Token is active, checking for issuer_state and attestation")
-
-		// Manually add extra claims from the introspection session
-		if resp, ok := ir.(*fosite.IntrospectionResponse); ok {
-			session := resp.AccessRequester.GetSession()
-			if ds, ok := session.(*openid.DefaultSession); ok && ds.Claims != nil && ds.Claims.Extra != nil {
-				for key, value := range ds.Claims.Extra {
-					response[key] = value
-					h.Log.Debugf("🔍 Added extra claim to response [%s]: %v", key, value)
-				}
-			}
-
-			// Add scope to the response if not present
-			if _, hasScope := response["scope"]; !hasScope {
-				if accessRequester := resp.AccessRequester; accessRequester != nil {
-					h.Log.Debugf("🔍 Local AccessRequester is not nil")
-					scopes := accessRequester.GetGrantedScopes()
-					h.Log.Debugf("🔍 Local GetGrantedScopes returned: %v", scopes)
-					if len(scopes) > 0 {
-						response["scope"] = strings.Join(scopes, " ")
-						h.Log.Debugf("🔍 Added scope to local introspection response: %v", scopes)
-					} else {
-						h.Log.Debugf("🔍 Local No scopes returned from GetGrantedScopes, checking session Extra")
-						// Check if scopes are stored in the session's Extra field
-						if session := resp.AccessRequester.GetSession(); session != nil {
-							if ds, ok := session.(*openid.DefaultSession); ok && ds.Claims != nil && ds.Claims.Extra != nil {
-								if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]interface{}); ok {
-									var scopeStrings []string
-									for _, scope := range grantedScopes {
-										if scopeStr, ok := scope.(string); ok {
-											scopeStrings = append(scopeStrings, scopeStr)
-										}
-									}
-									if len(scopeStrings) > 0 {
-										response["scope"] = strings.Join(scopeStrings, " ")
-										h.Log.Debugf("🔍 Added scope from session Extra to local introspection response: %v", scopeStrings)
-									}
-								} else if grantedScopes, ok := ds.Claims.Extra["granted_scopes"].([]string); ok {
-									if len(grantedScopes) > 0 {
-										response["scope"] = strings.Join(grantedScopes, " ")
-										h.Log.Debugf("🔍 Added scope from session Extra to local introspection response: %v", grantedScopes)
-									}
-								}
-							}
-						}
-					}
-				} else {
-					h.Log.Debugf("🔍 Local AccessRequester is nil")
-				}
-			}
-		}
-
-		h.Log.Debugf("✅ Attestation and issuer_state info added from introspection session")
-	} else {
-		h.Log.Debugf("⚠️ Token is not active (active=%t, ok=%t)", active, ok)
-	}
-
-	h.Log.Debugf("🔍 Final response before encoding: %+v", response)
-
-	// Write the modified response
-	w.Header().Set("Content-Type", "application/json;charset=UTF-8")
-	w.WriteHeader(capture.statusCode)
-	json.NewEncoder(w).Encode(response)
-}
-
-// handleManualIntrospection performs token introspection manually when Fosite fails but JWT auth succeeds
-func (h *IntrospectionHandler) handleManualIntrospection(w http.ResponseWriter, r *http.Request, clientID string) {
-	tokenValue := r.FormValue("token")
-	if tokenValue == "" {
-		h.Log.Errorf("❌ No token provided for manual introspection")
-		http.Error(w, "invalid_request: missing token", http.StatusBadRequest)
-		return
-	}
-
-	h.Log.Debugf("🔍 Performing manual introspection for token from client: %s", clientID)
-
-	// Parse the token to extract claims
-	parts := strings.Split(tokenValue, ".")
-	if len(parts) != 3 {
-		h.Log.Errorf("❌ Invalid JWT format for manual introspection")
-		response := map[string]interface{}{
-			"active": false,
-			"error":  "invalid_token",
-		}
-		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(response)
-		return
-	}
-
-	// Decode the payload
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		h.Log.Errorf("❌ Error decoding JWT payload: %v", err)
-		response := map[string]interface{}{
-			"active": false,
-			"error":  "invalid_token",
-		}
-		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(response)
-		return
-	}
-
-	// Parse the claims
-	var claims map[string]interface{}
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		h.Log.Errorf("❌ Error parsing JWT claims: %v", err)
-		response := map[string]interface{}{
-			"active": false,
-			"error":  "invalid_token",
-		}
-		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(response)
-		return
-	}
-
-	// Check if token is expired
-	now := time.Now().Unix()
-	var exp int64
-	if expVal, ok := claims["exp"].(float64); ok {
-		exp = int64(expVal)
-	}
-
-	active := exp == 0 || exp > now
-
-	// Build introspection response
-	response := map[string]interface{}{
-		"active": active,
-	}
-
-	if active {
-		// Add standard claims
-		if sub, ok := claims["sub"].(string); ok {
-			response["sub"] = sub
-		}
-		if iss, ok := claims["iss"].(string); ok {
-			response["iss"] = iss
-		}
-		if aud, ok := claims["aud"].(string); ok {
-			response["aud"] = aud
-		}
-		if clientId, ok := claims["client_id"].(string); ok {
-			response["client_id"] = clientId
-		}
-		if scope, ok := claims["scope"].(string); ok {
-			response["scope"] = scope
-		}
-		if tokenType, ok := claims["token_type"].(string); ok {
-			response["token_type"] = tokenType
-		}
-		if exp > 0 {
-			response["exp"] = exp
-		}
-		if iat, ok := claims["iat"].(float64); ok {
-			response["iat"] = int64(iat)
-		}
-
-		// Add issuer_state if present
-		if issuerState, exists := claims["issuer_state"]; exists {
-			response["issuer_state"] = issuerState
-		}
-
-		// Add attestation information for JWT-authenticated clients
-		if attestationResult, hasAttestation := attestation.GetAttestationResult(r.Context()); hasAttestation && attestationResult.Valid {
-			attestationInfo := map[string]interface{}{
-				"attestation_verified":    true,
-				"attestation_trust_level": attestationResult.TrustLevel,
-				"attestation_issued_at":   attestationResult.IssuedAt.Unix(),
-				"attestation_expires_at":  attestationResult.ExpiresAt.Unix(),
-			}
-
-			if attestationResult.Claims != nil {
-				if keyId, ok := attestationResult.Claims["att_device_id"].(string); ok && keyId != "" {
-					attestationInfo["attestation_key_id"] = keyId
-				} else if issuerKeyId, ok := attestationResult.Claims["iss"].(string); ok && strings.Contains(issuerKeyId, "hsm:") {
-					// Extract key ID from issuer claim like "hsm:hsm_ae26b334"
-					parts := strings.Split(issuerKeyId, ":")
-					if len(parts) == 2 {
-						attestationInfo["attestation_key_id"] = parts[1]
-					}
-				}
-				if hsmBacked, ok := attestationResult.Claims["att_hardware_backed"].(bool); ok {
-					attestationInfo["hsm_backed"] = hsmBacked
-				}
-				if bioAuth, ok := attestationResult.Claims["att_biometric"].(bool); ok {
-					attestationInfo["bio_authenticated"] = bioAuth
-				}
-			}
-
-			response["attestation"] = attestationInfo
-		}
-	}
-
-	h.Log.Debugf("✅ Manual introspection completed - Active: %t", active)
-
-	w.Header().Set("Content-Type", "application/json;charset=UTF-8")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(response)
+	return nil
 }
 
 // performUpstreamIntrospection performs introspection against the upstream provider

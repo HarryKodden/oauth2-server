@@ -150,58 +150,16 @@ func (h *RegistrationHandler) handleListClients(w http.ResponseWriter, r *http.R
 		http.Error(w, "Failed to list clients", http.StatusInternalServerError)
 		return
 	}
-
 	if !full && !wantConfig {
-		clientIDs := make([]string, 0, len(clients))
-		for _, client := range clients {
-			if client != nil && client.GetID() != "" {
-				clientIDs = append(clientIDs, client.GetID())
-			}
-		}
-		h.log.Printf("✅ [CLIENTS] Found %d registered clients", len(clientIDs))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"client_ids": clientIDs,
-			"count":      len(clientIDs),
-		})
+		h.writeClientIDList(w, clients)
 		return
 	}
-
-	details := make([]ClientResponse, 0, len(clients))
-	for _, client := range clients {
-		if client == nil || client.GetID() == "" {
-			continue
-		}
-		details = append(details, h.buildClientResponse(r.Context(), client))
-	}
+	details := collectClientResponses(r.Context(), h, clients)
 	h.log.Printf("✅ [CLIENTS] Exported %d registered clients", len(details))
-
 	if wantConfig {
-		cfgClients := make([]config.ClientConfig, 0, len(details))
-		for _, d := range details {
-			cfgClients = append(cfgClients, clientResponseToConfig(d))
-		}
-		payload := struct {
-			Clients []config.ClientConfig `json:"clients" yaml:"clients"`
-		}{Clients: cfgClients}
-
-		if wantYAML {
-			w.Header().Set("Content-Type", "application/yaml")
-			enc := yaml.NewEncoder(w)
-			enc.SetIndent(2)
-			if err := enc.Encode(payload); err != nil {
-				h.log.Errorf("❌ [CLIENTS] Failed to encode YAML: %v", err)
-				http.Error(w, "Failed to encode response", http.StatusInternalServerError)
-			}
-			_ = enc.Close()
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(payload)
+		h.writeConfigShapedClients(w, details, wantYAML)
 		return
 	}
-
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"clients": details,
@@ -209,85 +167,148 @@ func (h *RegistrationHandler) handleListClients(w http.ResponseWriter, r *http.R
 	})
 }
 
+func (h *RegistrationHandler) writeClientIDList(w http.ResponseWriter, clients []fosite.Client) {
+	clientIDs := make([]string, 0, len(clients))
+	for _, client := range clients {
+		if client != nil && client.GetID() != "" {
+			clientIDs = append(clientIDs, client.GetID())
+		}
+	}
+	h.log.Printf("✅ [CLIENTS] Found %d registered clients", len(clientIDs))
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"client_ids": clientIDs,
+		"count":      len(clientIDs),
+	})
+}
+
+func collectClientResponses(ctx context.Context, h *RegistrationHandler, clients []fosite.Client) []ClientResponse {
+	details := make([]ClientResponse, 0, len(clients))
+	for _, client := range clients {
+		if client == nil || client.GetID() == "" {
+			continue
+		}
+		details = append(details, h.buildClientResponse(ctx, client))
+	}
+	return details
+}
+
+func (h *RegistrationHandler) writeConfigShapedClients(w http.ResponseWriter, details []ClientResponse, wantYAML bool) {
+	cfgClients := make([]config.ClientConfig, 0, len(details))
+	for _, d := range details {
+		cfgClients = append(cfgClients, clientResponseToConfig(d))
+	}
+	payload := struct {
+		Clients []config.ClientConfig `json:"clients" yaml:"clients"`
+	}{Clients: cfgClients}
+	if !wantYAML {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(payload)
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml")
+	enc := yaml.NewEncoder(w)
+	enc.SetIndent(2)
+	if err := enc.Encode(payload); err != nil {
+		h.log.Errorf("❌ [CLIENTS] Failed to encode YAML: %v", err)
+		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
+	}
+	_ = enc.Close()
+}
+
 func (h *RegistrationHandler) buildClientResponse(ctx context.Context, client fosite.Client) ClientResponse {
 	clientID := client.GetID()
-
-	var clientSecret string
-	if !client.IsPublic() {
-		if secret, ok := GetClientSecret(ctx, clientID, h.storage, h.secretManager); ok {
-			clientSecret = secret
-		} else if h.config != nil {
-			// Fall back to secrets from the startup config for clients that
-			// were seeded without StoreClientSecret.
-			for _, c := range h.config.Clients {
-				if c.ID == clientID && c.Secret != "" {
-					clientSecret = c.Secret
-					break
-				}
-			}
-		}
-	}
-
-	var attestationConfig *config.ClientAttestationConfig
-	if att, ok := GetClientAttestationConfig(ctx, clientID, h.storage); ok {
-		attestationConfig = att
-	} else if h.config != nil && h.config.Attestation != nil {
-		for i := range h.config.Attestation.Clients {
-			if h.config.Attestation.Clients[i].ClientID == clientID {
-				cfg := h.config.Attestation.Clients[i]
-				attestationConfig = &cfg
-				break
-			}
-		}
-	}
-
-	var (
-		claims              string
-		forceAuthentication bool
-		forceConsent        bool
-		authMethod          = "client_secret_basic"
-		signingAlg          string
-		jwksURI             string
-		jwks                json.RawMessage
-	)
-	if customClient, ok := client.(*types.CustomClient); ok {
-		if customClient.Claims != nil {
-			claims = strings.Join(customClient.Claims, " ")
-		}
-		forceAuthentication = customClient.ForceAuthentication
-		forceConsent = customClient.ForceConsent
-		authMethod = customClient.GetTokenEndpointAuthMethod()
-		signingAlg = customClient.TokenEndpointAuthSigningAlgorithm
-		jwksURI = customClient.JSONWebKeysURI
-		if customClient.JSONWebKeys != nil {
-			if raw, err := json.Marshal(customClient.JSONWebKeys); err == nil {
-				jwks = raw
-			}
-		}
-	} else if client.IsPublic() {
-		authMethod = "none"
-	}
-
+	fields := customClientResponseFields(client)
 	return ClientResponse{
 		ClientID:                          clientID,
-		ClientSecret:                      clientSecret,
+		ClientSecret:                      h.lookupStoredOrConfigSecret(ctx, client),
 		ClientSecretExpiresAt:             0,
 		ClientIdIssuedAt:                  time.Now().Unix(),
 		RedirectURIs:                      client.GetRedirectURIs(),
-		TokenEndpointAuthMethod:           authMethod,
-		TokenEndpointAuthSigningAlgorithm: signingAlg,
+		TokenEndpointAuthMethod:           fields.authMethod,
+		TokenEndpointAuthSigningAlgorithm: fields.signingAlg,
 		GrantTypes:                        client.GetGrantTypes(),
 		ResponseTypes:                     client.GetResponseTypes(),
 		Scope:                             strings.Join(client.GetScopes(), " "),
-		Claims:                            claims,
-		JwksURI:                           jwksURI,
-		Jwks:                              jwks,
-		ForceAuthentication:               forceAuthentication,
-		ForceConsent:                      forceConsent,
+		Claims:                            fields.claims,
+		JwksURI:                           fields.jwksURI,
+		Jwks:                              fields.jwks,
+		ForceAuthentication:               fields.forceAuthentication,
+		ForceConsent:                      fields.forceConsent,
 		Audience:                          client.GetAudience(),
-		AttestationConfig:                 attestationConfig,
+		AttestationConfig:                 h.lookupStoredOrConfigAttestation(ctx, clientID),
 		Public:                            client.IsPublic(),
 	}
+}
+
+func (h *RegistrationHandler) lookupStoredOrConfigSecret(ctx context.Context, client fosite.Client) string {
+	if client.IsPublic() {
+		return ""
+	}
+	clientID := client.GetID()
+	if secret, ok := GetClientSecret(ctx, clientID, h.storage, h.secretManager); ok {
+		return secret
+	}
+	if h.config == nil {
+		return ""
+	}
+	for _, c := range h.config.Clients {
+		if c.ID == clientID && c.Secret != "" {
+			return c.Secret
+		}
+	}
+	return ""
+}
+
+func (h *RegistrationHandler) lookupStoredOrConfigAttestation(ctx context.Context, clientID string) *config.ClientAttestationConfig {
+	if att, ok := GetClientAttestationConfig(ctx, clientID, h.storage); ok {
+		return att
+	}
+	if h.config == nil || h.config.Attestation == nil {
+		return nil
+	}
+	for i := range h.config.Attestation.Clients {
+		if h.config.Attestation.Clients[i].ClientID == clientID {
+			cfg := h.config.Attestation.Clients[i]
+			return &cfg
+		}
+	}
+	return nil
+}
+
+type customClientFields struct {
+	claims              string
+	forceAuthentication bool
+	forceConsent        bool
+	authMethod          string
+	signingAlg          string
+	jwksURI             string
+	jwks                json.RawMessage
+}
+
+func customClientResponseFields(client fosite.Client) customClientFields {
+	fields := customClientFields{authMethod: "client_secret_basic"}
+	customClient, ok := client.(*types.CustomClient)
+	if !ok {
+		if client.IsPublic() {
+			fields.authMethod = "none"
+		}
+		return fields
+	}
+	if customClient.Claims != nil {
+		fields.claims = strings.Join(customClient.Claims, " ")
+	}
+	fields.forceAuthentication = customClient.ForceAuthentication
+	fields.forceConsent = customClient.ForceConsent
+	fields.authMethod = customClient.GetTokenEndpointAuthMethod()
+	fields.signingAlg = customClient.TokenEndpointAuthSigningAlgorithm
+	fields.jwksURI = customClient.JSONWebKeysURI
+	if customClient.JSONWebKeys != nil {
+		if raw, err := json.Marshal(customClient.JSONWebKeys); err == nil {
+			fields.jwks = raw
+		}
+	}
+	return fields
 }
 
 func clientResponseToConfig(d ClientResponse) config.ClientConfig {

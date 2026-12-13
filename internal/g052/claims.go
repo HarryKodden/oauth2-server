@@ -16,68 +16,77 @@ func ApplyClaimTransforms(in map[string]interface{}, ri *config.RemoteIssuerConf
 		return map[string]interface{}{"active": false}
 	}
 	if ri == nil {
-		out := make(map[string]interface{}, len(in))
-		for k, v := range in {
-			out[k] = v
-		}
-		return out
+		return cloneStringAnyMap(in)
 	}
 
-	drop := make(map[string]struct{}, len(ri.DropClaims))
-	for _, k := range ri.DropClaims {
+	drop := dropClaimSet(ri.DropClaims)
+	out := make(map[string]interface{}, len(in))
+	copyStandardClaims(in, out, ri.ClaimMapping)
+	applyExtraClaimTransforms(in, out, drop, ri)
+	return out
+}
+
+func cloneStringAnyMap(in map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func dropClaimSet(names []string) map[string]struct{} {
+	drop := make(map[string]struct{}, len(names))
+	for _, k := range names {
 		drop[k] = struct{}{}
 	}
+	return drop
+}
 
-	out := make(map[string]interface{}, len(in))
-
-	// Always copy active as-is when present.
+func copyStandardClaims(in, out map[string]interface{}, mapping config.ClaimMapping) {
 	if v, ok := in["active"]; ok {
 		out["active"] = v
 	}
-
-	// Protected claims: copy unchanged.
 	for k := range ProtectedClaims {
 		if v, ok := in[k]; ok {
 			out[k] = v
 		}
 	}
-
-	mapping := ri.ClaimMapping
-
-	// Standard string claims.
-	if v, ok := in["sub"].(string); ok {
-		out["sub"] = mapping.TranslateString("sub", v)
-	} else if v, ok := in["sub"]; ok {
-		out["sub"] = v
-	}
-	if v, ok := in["username"].(string); ok {
-		out["username"] = mapping.TranslateString("username", v)
-	} else if v, ok := in["username"]; ok {
-		out["username"] = v
-	}
-
-	// scope: space-separated → string_arrays mapping
-	if v, ok := in["scope"].(string); ok {
-		parts := splitScope(v)
-		mapped := mapping.TranslateStringSlice("scope", parts)
-		out["scope"] = strings.Join(mapped, " ")
-	} else if v, ok := in["scope"]; ok {
-		out["scope"] = v
-	}
-
-	// aud: string or []string / []any → string_arrays mapping
+	copyMappedStringClaim(in, out, mapping, "sub")
+	copyMappedStringClaim(in, out, mapping, "username")
+	copyMappedScope(in, out, mapping)
 	if v, ok := in["aud"]; ok {
 		out["aud"] = mapAud(mapping, v)
 	}
+}
 
-	// Remaining / extra claims: drop → rename → value-map (lookup by original name).
+func copyMappedStringClaim(in, out map[string]interface{}, mapping config.ClaimMapping, key string) {
+	if v, ok := in[key].(string); ok {
+		out[key] = mapping.TranslateString(key, v)
+		return
+	}
+	if v, ok := in[key]; ok {
+		out[key] = v
+	}
+}
+
+func copyMappedScope(in, out map[string]interface{}, mapping config.ClaimMapping) {
+	if v, ok := in["scope"].(string); ok {
+		mapped := mapping.TranslateStringSlice("scope", splitScope(v))
+		out["scope"] = strings.Join(mapped, " ")
+		return
+	}
+	if v, ok := in["scope"]; ok {
+		out["scope"] = v
+	}
+}
+
+func applyExtraClaimTransforms(in, out map[string]interface{}, drop map[string]struct{}, ri *config.RemoteIssuerConfig) {
 	handled := map[string]struct{}{
 		"active": {}, "sub": {}, "username": {}, "scope": {}, "aud": {},
 	}
 	for k := range ProtectedClaims {
 		handled[k] = struct{}{}
 	}
-
 	for k, v := range in {
 		if _, ok := handled[k]; ok {
 			continue
@@ -85,16 +94,19 @@ func ApplyClaimTransforms(in map[string]interface{}, ri *config.RemoteIssuerConf
 		if _, ok := drop[k]; ok {
 			continue
 		}
-		newK := k
-		if renamed, ok := ri.ClaimRenaming[k]; ok && renamed != "" {
-			if _, protected := ProtectedClaims[renamed]; !protected {
-				newK = renamed
-			}
-		}
-		out[newK] = mapExtraValue(mapping, k, v)
+		out[renamedClaimKey(ri, k)] = mapExtraValue(ri.ClaimMapping, k, v)
 	}
+}
 
-	return out
+func renamedClaimKey(ri *config.RemoteIssuerConfig, k string) string {
+	renamed, ok := ri.ClaimRenaming[k]
+	if !ok || renamed == "" {
+		return k
+	}
+	if _, protected := ProtectedClaims[renamed]; protected {
+		return k
+	}
+	return renamed
 }
 
 func mapAud(m config.ClaimMapping, v interface{}) interface{} {

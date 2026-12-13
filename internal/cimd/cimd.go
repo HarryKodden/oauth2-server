@@ -69,71 +69,82 @@ func IsCIMDClientID(id string, cfg *config.Config) bool {
 
 // FetchMetadata fetches JSON metadata from the given location and returns a map
 func FetchMetadata(ctx context.Context, location string) (map[string]interface{}, time.Time, time.Time, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+	meta, header, err := fetchMetadataJSON(ctx, location)
 	if err != nil {
 		return nil, time.Time{}, time.Time{}, err
+	}
+	expires := metadataExpiryFromHeader(header)
+	updatedAt := time.Now()
+	expires = capMetadataExpiry(expires)
+	return meta, expires, updatedAt, nil
+}
+
+func fetchMetadataJSON(ctx context.Context, location string) (map[string]interface{}, http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+	if err != nil {
+		return nil, nil, err
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, time.Time{}, time.Time{}, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, time.Time{}, time.Time{}, fmt.Errorf("failed to fetch metadata: status %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("failed to fetch metadata: status %d", resp.StatusCode)
 	}
-
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, time.Time{}, time.Time{}, err
+		return nil, nil, err
 	}
-
 	var meta map[string]interface{}
 	if err := json.Unmarshal(body, &meta); err != nil {
-		return nil, time.Time{}, time.Time{}, err
+		return nil, nil, err
 	}
+	return meta, resp.Header, nil
+}
 
-	// Determine expiry from Cache-Control or Expires header (simplified)
-	var expires time.Time
-	if cc := resp.Header.Get("Cache-Control"); cc != "" {
-		// look for max-age
-		if strings.Contains(cc, "max-age=") {
-			parts := strings.Split(cc, "max-age=")
-			if len(parts) > 1 {
-				var s string
-				s = parts[1]
-				// strip possible trailing
-				if i := strings.IndexAny(s, ", "); i != -1 {
-					s = s[:i]
-				}
-				if sec, err := time.ParseDuration(s + "s"); err == nil {
-					expires = time.Now().Add(sec)
-				}
-			}
+func metadataExpiryFromHeader(header http.Header) time.Time {
+	if expires, ok := maxAgeExpiry(header.Get("Cache-Control")); ok {
+		return expires
+	}
+	if ex := header.Get("Expires"); ex != "" {
+		if t, err := http.ParseTime(ex); err == nil {
+			return t
 		}
 	}
+	return time.Time{}
+}
+
+func maxAgeExpiry(cacheControl string) (time.Time, bool) {
+	if cacheControl == "" || !strings.Contains(cacheControl, "max-age=") {
+		return time.Time{}, false
+	}
+	parts := strings.Split(cacheControl, "max-age=")
+	if len(parts) <= 1 {
+		return time.Time{}, false
+	}
+	s := parts[1]
+	if i := strings.IndexAny(s, ", "); i != -1 {
+		s = s[:i]
+	}
+	sec, err := time.ParseDuration(s + "s")
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Now().Add(sec), true
+}
+
+func capMetadataExpiry(expires time.Time) time.Time {
 	if expires.IsZero() {
-		if ex := resp.Header.Get("Expires"); ex != "" {
-			if t, err := http.ParseTime(ex); err == nil {
-				expires = t
-			}
-		}
+		return time.Now().Add(24 * time.Hour)
 	}
-
-	updatedAt := time.Now()
-	if !expires.IsZero() {
-		// cap at 1 day for safety
-		max := time.Now().Add(24 * time.Hour)
-		if expires.After(max) {
-			expires = max
-		}
-	} else {
-		// default to 1 day
-		expires = time.Now().Add(24 * time.Hour)
+	max := time.Now().Add(24 * time.Hour)
+	if expires.After(max) {
+		return max
 	}
-
-	return meta, expires, updatedAt, nil
+	return expires
 }
 
 // isHostAllowlisted checks if the host is allowed by allowlist when enabled
@@ -200,59 +211,88 @@ func ValidateMetadataPolicy(meta map[string]interface{}, cfg *config.Config) err
 	if !cimdCfg.MetadataPolicyEnabled || strings.TrimSpace(cimdCfg.MetadataPolicy) == "" {
 		return nil
 	}
-	// policy is semicolon separated list of key:value
 	parts := strings.Split(cimdCfg.MetadataPolicy, ";")
 	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
+		if err := applyMetadataPolicyPart(meta, p); err != nil {
+			return err
 		}
-		kv := strings.SplitN(p, ":", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		key := strings.TrimSpace(kv[0])
-		vals := strings.Split(kv[1], ",")
-		for i := range vals {
-			vals[i] = strings.TrimSpace(vals[i])
-		}
+	}
+	return nil
+}
 
-		switch key {
-		case "required_fields":
-			for _, f := range vals {
-				if f == "" {
-					continue
-				}
-				if _, ok := meta[f]; !ok {
-					return fmt.Errorf("metadata policy violation: required field '%s' missing", f)
-				}
-			}
-		case "forbidden_fields":
-			for _, f := range vals {
-				if f == "" {
-					continue
-				}
-				if _, ok := meta[f]; ok {
-					return fmt.Errorf("metadata policy violation: forbidden field '%s' present", f)
-				}
-			}
-		case "required_grant_types":
-			// check that grant_types contains each required
-			arr, _ := meta["grant_types"].([]interface{})
-			gm := make(map[string]bool)
-			for _, v := range arr {
-				if s, ok := v.(string); ok {
-					gm[s] = true
-				}
-			}
-			for _, req := range vals {
-				if req == "" {
-					continue
-				}
-				if !gm[req] {
-					return fmt.Errorf("metadata policy violation: required grant type '%s' missing", req)
-				}
-			}
+func applyMetadataPolicyPart(meta map[string]interface{}, part string) error {
+	part = strings.TrimSpace(part)
+	if part == "" {
+		return nil
+	}
+	kv := strings.SplitN(part, ":", 2)
+	if len(kv) != 2 {
+		return nil
+	}
+	key := strings.TrimSpace(kv[0])
+	vals := splitPolicyValues(kv[1])
+	return applyMetadataPolicyRule(meta, key, vals)
+}
+
+func splitPolicyValues(raw string) []string {
+	vals := strings.Split(raw, ",")
+	for i := range vals {
+		vals[i] = strings.TrimSpace(vals[i])
+	}
+	return vals
+}
+
+func applyMetadataPolicyRule(meta map[string]interface{}, key string, vals []string) error {
+	switch key {
+	case "required_fields":
+		return requireMetadataFields(meta, vals)
+	case "forbidden_fields":
+		return forbidMetadataFields(meta, vals)
+	case "required_grant_types":
+		return requireGrantTypes(meta, vals)
+	default:
+		return nil
+	}
+}
+
+func requireMetadataFields(meta map[string]interface{}, fields []string) error {
+	for _, f := range fields {
+		if f == "" {
+			continue
+		}
+		if _, ok := meta[f]; !ok {
+			return fmt.Errorf("metadata policy violation: required field '%s' missing", f)
+		}
+	}
+	return nil
+}
+
+func forbidMetadataFields(meta map[string]interface{}, fields []string) error {
+	for _, f := range fields {
+		if f == "" {
+			continue
+		}
+		if _, ok := meta[f]; ok {
+			return fmt.Errorf("metadata policy violation: forbidden field '%s' present", f)
+		}
+	}
+	return nil
+}
+
+func requireGrantTypes(meta map[string]interface{}, required []string) error {
+	arr, _ := meta["grant_types"].([]interface{})
+	gm := make(map[string]bool)
+	for _, v := range arr {
+		if s, ok := v.(string); ok {
+			gm[s] = true
+		}
+	}
+	for _, req := range required {
+		if req == "" {
+			continue
+		}
+		if !gm[req] {
+			return fmt.Errorf("metadata policy violation: required grant type '%s' missing", req)
 		}
 	}
 	return nil
@@ -287,136 +327,143 @@ func CreateClientFromMetadata(meta map[string]interface{}, location string, expi
 		return nil, errors.New("client_id missing")
 	}
 
-	dc := &fosite.DefaultClient{
-		ID: cid,
-	}
-
-	if arr, ok := meta["redirect_uris"].([]interface{}); ok {
-		for _, v := range arr {
-			if s, ok := v.(string); ok {
-				dc.RedirectURIs = append(dc.RedirectURIs, s)
-			}
-		}
-	}
-	if arr, ok := meta["grant_types"].([]interface{}); ok {
-		for _, v := range arr {
-			if s, ok := v.(string); ok {
-				dc.GrantTypes = append(dc.GrantTypes, s)
-			}
-		}
-	}
-	if arr, ok := meta["response_types"].([]interface{}); ok {
-		for _, v := range arr {
-			if s, ok := v.(string); ok {
-				dc.ResponseTypes = append(dc.ResponseTypes, s)
-			}
-		}
-	}
-	authMethod := ""
-	if s, ok := meta["token_endpoint_auth_method"].(string); ok {
-		authMethod = s
-		if s == "none" {
-			dc.Public = true
-		}
-	}
+	dc := &fosite.DefaultClient{ID: cid}
+	dc.RedirectURIs = stringSliceFromMeta(meta, "redirect_uris")
+	dc.GrantTypes = stringSliceFromMeta(meta, "grant_types")
+	dc.ResponseTypes = stringSliceFromMeta(meta, "response_types")
+	authMethod := applyTokenEndpointAuth(meta, dc)
 	if s, ok := meta["scope"].(string); ok {
 		dc.Scopes = strings.Split(s, " ")
 	}
-	if arr, ok := meta["audience"].([]interface{}); ok {
-		for _, v := range arr {
-			if s, ok := v.(string); ok {
-				dc.Audience = append(dc.Audience, s)
-			}
-		}
-	}
+	dc.Audience = stringSliceFromMeta(meta, "audience")
 
 	cc := &types.CustomClient{
 		DefaultClient:           dc,
 		TokenEndpointAuthMethod: authMethod,
 	}
+	applyClientKeysFromMeta(cc, meta)
+	cc.MetadataDocumentLocation = location
+	cc.MetadataDocumentExpiresAt = expires.Unix()
+	cc.MetadataDocumentUpdatedAt = updatedAt.Unix()
+	cc.DiscoveredByMetadataDocument = true
+	return cc, nil
+}
+
+func stringSliceFromMeta(meta map[string]interface{}, key string) []string {
+	arr, ok := meta[key].([]interface{})
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, v := range arr {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func applyTokenEndpointAuth(meta map[string]interface{}, dc *fosite.DefaultClient) string {
+	s, ok := meta["token_endpoint_auth_method"].(string)
+	if !ok {
+		return ""
+	}
+	if s == "none" {
+		dc.Public = true
+	}
+	return s
+}
+
+func applyClientKeysFromMeta(cc *types.CustomClient, meta map[string]interface{}) {
 	if s, ok := meta["jwks_uri"].(string); ok {
 		cc.JSONWebKeysURI = s
 	}
 	if s, ok := meta["token_endpoint_auth_signing_alg"].(string); ok {
 		cc.TokenEndpointAuthSigningAlgorithm = s
 	}
-	if jwksRaw, ok := meta["jwks"]; ok && jwksRaw != nil {
-		raw, err := json.Marshal(jwksRaw)
-		if err == nil {
-			if set, err := auth.ParseClientJWKS(raw); err == nil {
-				cc.JSONWebKeys = set
-			}
-		}
+	jwksRaw, ok := meta["jwks"]
+	if !ok || jwksRaw == nil {
+		return
 	}
-	cc.MetadataDocumentLocation = location
-	cc.MetadataDocumentExpiresAt = expires.Unix()
-	cc.MetadataDocumentUpdatedAt = updatedAt.Unix()
-	cc.DiscoveredByMetadataDocument = true
-
-	return cc, nil
+	raw, err := json.Marshal(jwksRaw)
+	if err != nil {
+		return
+	}
+	set, err := auth.ParseClientJWKS(raw)
+	if err == nil {
+		cc.JSONWebKeys = set
+	}
 }
 
 // RegisterClientFromMetadata fetches metadata and registers the client using provided storage
 func RegisterClientFromMetadata(ctx context.Context, cfg *config.Config, storage store.Storage, location string) (*types.CustomClient, error) {
-	// Parse URL and enforce allowlist if enabled
 	u, err := url.Parse(location)
 	if err != nil {
 		return nil, err
 	}
-
 	if !isHostAllowlisted(u, cfg) {
 		return nil, fmt.Errorf("client metadata host %s not allowlisted", u.Hostname())
 	}
-
-	// Rate limit fetches per host to prevent abuse
 	if err := enforceFetchRateLimit(u, cfg); err != nil {
 		return nil, err
 	}
-
-	// Check existing client and cached metadata expiry
-	if existing, err := storage.GetClient(ctx, location); err == nil {
-		if cc, ok := existing.(*types.CustomClient); ok && cc.DiscoveredByMetadataDocument {
-			if cc.MetadataDocumentExpiresAt > time.Now().Unix() && !getCIMDConfig(cfg).AlwaysRetrieved {
-				// Still valid cache; return without fetching
-				return cc, nil
-			}
-		}
+	if cc, ok := cachedCIMDClient(ctx, cfg, storage, location); ok {
+		return cc, nil
 	}
 
 	meta, expires, updatedAt, err := FetchMetadata(ctx, location)
 	if err != nil {
 		return nil, err
 	}
-
-	// Cap expiry based on configuration
-	if cimdCfg := getCIMDConfig(cfg); cimdCfg.CacheMaxSeconds > 0 {
-		capT := time.Now().Add(time.Duration(cimdCfg.CacheMaxSeconds) * time.Second)
-		if expires.After(capT) {
-			expires = capT
-		}
-	}
-
+	expires = capCIMDCacheExpiry(expires, cfg)
 	if err := ValidateMetadata(meta, location); err != nil {
 		return nil, err
 	}
-
-	// Apply metadata policy checks if configured
 	if err := ValidateMetadataPolicy(meta, cfg); err != nil {
 		return nil, err
 	}
-
 	client, err := CreateClientFromMetadata(meta, location, expires, updatedAt)
 	if err != nil {
 		return nil, err
 	}
+	if err := upsertCIMDClient(ctx, storage, client); err != nil {
+		return nil, err
+	}
+	return client, nil
+}
 
-	// Try create; if client exists, update instead
+func cachedCIMDClient(ctx context.Context, cfg *config.Config, storage store.Storage, location string) (*types.CustomClient, bool) {
+	existing, err := storage.GetClient(ctx, location)
+	if err != nil {
+		return nil, false
+	}
+	cc, ok := existing.(*types.CustomClient)
+	if !ok || !cc.DiscoveredByMetadataDocument {
+		return nil, false
+	}
+	if cc.MetadataDocumentExpiresAt > time.Now().Unix() && !getCIMDConfig(cfg).AlwaysRetrieved {
+		return cc, true
+	}
+	return nil, false
+}
+
+func capCIMDCacheExpiry(expires time.Time, cfg *config.Config) time.Time {
+	cimdCfg := getCIMDConfig(cfg)
+	if cimdCfg.CacheMaxSeconds <= 0 {
+		return expires
+	}
+	capT := time.Now().Add(time.Duration(cimdCfg.CacheMaxSeconds) * time.Second)
+	if expires.After(capT) {
+		return capT
+	}
+	return expires
+}
+
+func upsertCIMDClient(ctx context.Context, storage store.Storage, client *types.CustomClient) error {
 	if err := storage.CreateClient(ctx, client); err != nil {
-		// Attempt to update existing client
 		if err2 := storage.UpdateClient(ctx, client.ID, client); err2 != nil {
-			return nil, err
+			return err
 		}
 	}
-
-	return client, nil
+	return nil
 }

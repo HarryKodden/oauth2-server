@@ -965,175 +965,18 @@ func (s *SQLiteStore) UnmarshalDeviceRequestWithClientID(data []byte) (fosite.De
 }
 
 func (s *SQLiteStore) UnmarshalRequestWithClientID(data []byte) (fosite.Requester, error) {
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		log.Printf("❌ UnmarshalRequestWithClientID: failed to unmarshal raw: %v", err)
-		return nil, err
-	}
-
-	clientID, _ := raw["_client_id"].(string)
-	typ, _ := raw["_type"].(string)
-
-	delete(raw, "_client_id")
-	delete(raw, "_type")
-
-	requestData, err := json.Marshal(raw)
+	raw, clientID, typ, requestData, err := parseRequestEnvelope(data)
 	if err != nil {
 		return nil, err
 	}
-
-	var request fosite.Requester
-	switch typ {
-	case "Request":
-		// Extract session and client data before unmarshaling the request
-		var sessionData interface{}
-		if sess, ok := raw["session"]; ok {
-			sessionData = sess
-			delete(raw, "session")
-		}
-		var clientData interface{}
-		if client, ok := raw["client"]; ok {
-			clientData = client
-			delete(raw, "client")
-		}
-
-		requestData, err := json.Marshal(raw)
-		if err != nil {
-			return nil, err
-		}
-
-		var req fosite.Request
-		if err := json.Unmarshal(requestData, &req); err != nil {
-			log.Printf("❌ UnmarshalRequestWithClientID: failed to unmarshal Request: %v", err)
-			return nil, err
-		}
-
-		// Handle session separately
-		if sessionData != nil {
-			sessionBytes, err := json.Marshal(sessionData)
-			if err != nil {
-				return nil, err
-			}
-			var session openid.DefaultSession
-			if err := json.Unmarshal(sessionBytes, &session); err != nil {
-				log.Printf("❌ UnmarshalRequestWithClientID: failed to unmarshal session: %v", err)
-				return nil, err
-			}
-			req.Session = &session
-		}
-
-		// Handle client separately if not already set via clientID
-		if clientData != nil && clientID == "" {
-			clientBytes, err := json.Marshal(clientData)
-			if err != nil {
-				return nil, err
-			}
-			var client fosite.DefaultClient
-			if err := json.Unmarshal(clientBytes, &client); err != nil {
-				log.Printf("❌ UnmarshalRequestWithClientID: failed to unmarshal client: %v", err)
-				return nil, err
-			}
-			req.Client = &client
-		}
-
-		request = &req
-	case "AccessRequest":
-		var req fosite.AccessRequest
-		if err := json.Unmarshal(requestData, &req); err != nil {
-			log.Printf("❌ UnmarshalRequestWithClientID: failed to unmarshal AccessRequest: %v", err)
-			return nil, err
-		}
-		request = &req
-	default:
-		return nil, fmt.Errorf("unknown type: %s", typ)
+	request, err := unmarshalTypedRequester(typ, raw, requestData, clientID)
+	if err != nil {
+		return nil, err
 	}
-
-	// Set client if we have a client ID
-	if clientID != "" {
-		client, err := s.GetClient(context.Background(), clientID)
-		if err != nil {
-			log.Printf("❌ UnmarshalRequestWithClientID: GetClient error for %s: %v", clientID, err)
-			return nil, err
-		}
-		// Set client on the request
-		switch req := request.(type) {
-		case *fosite.Request:
-			req.Client = client
-		case *fosite.AccessRequest:
-			req.Client = client
-		}
-		log.Printf("✅ UnmarshalRequestWithClientID: set client %s on request", clientID)
+	if err := attachClientByID(s.GetClient, request, clientID); err != nil {
+		return nil, err
 	}
-
-	// Ensure granted scopes/audience are populated for requests that may have persisted without grants
-	getScopesFromSession := func(req fosite.Requester) []string {
-		if req == nil {
-			return nil
-		}
-		sess := req.GetSession()
-		ds, ok := sess.(*openid.DefaultSession)
-		if !ok || ds == nil || ds.Claims == nil || ds.Claims.Extra == nil {
-			return nil
-		}
-		if raw, ok := ds.Claims.Extra["granted_scopes"]; ok {
-			switch v := raw.(type) {
-			case []string:
-				return append([]string{}, v...)
-			case []interface{}:
-				var scopes []string
-				for _, item := range v {
-					if s, ok := item.(string); ok {
-						scopes = append(scopes, s)
-					}
-				}
-				return scopes
-			}
-		}
-		return nil
-	}
-
-	if ar, ok := request.(*fosite.AccessRequest); ok {
-		if len(ar.GrantedScope) == 0 && len(ar.Request.RequestedScope) > 0 {
-			ar.GrantedScope = append(fosite.Arguments{}, ar.Request.RequestedScope...)
-			log.Printf("🔧 UnmarshalRequestWithClientID: backfilled GrantedScope from RequestedScope for client %s", clientID)
-		}
-		if len(ar.GrantedAudience) == 0 && len(ar.Request.RequestedAudience) > 0 {
-			ar.GrantedAudience = append(fosite.Arguments{}, ar.Request.RequestedAudience...)
-			log.Printf("🔧 UnmarshalRequestWithClientID: backfilled GrantedAudience from RequestedAudience for client %s", clientID)
-		}
-		if len(ar.GrantedScope) == 0 && len(ar.Request.RequestedScope) == 0 {
-			scopes := getScopesFromSession(ar)
-			if len(scopes) == 0 && ar.Client != nil {
-				scopes = append([]string{}, ar.Client.GetScopes()...)
-			}
-			if len(scopes) > 0 {
-				ar.Request.RequestedScope = append(fosite.Arguments{}, scopes...)
-				ar.GrantedScope = append(fosite.Arguments{}, scopes...)
-				log.Printf("🔧 UnmarshalRequestWithClientID: backfilled GrantedScope from session/client scopes for client %s", clientID)
-			}
-		}
-	} else if req, ok := request.(*fosite.Request); ok {
-		if len(req.GrantedScope) == 0 && len(req.RequestedScope) > 0 {
-			req.GrantedScope = append(fosite.Arguments{}, req.RequestedScope...)
-			log.Printf("🔧 UnmarshalRequestWithClientID: backfilled GrantedScope from RequestedScope for client %s", clientID)
-		}
-		if len(req.GrantedAudience) == 0 && len(req.RequestedAudience) > 0 {
-			req.GrantedAudience = append(fosite.Arguments{}, req.RequestedAudience...)
-			log.Printf("🔧 UnmarshalRequestWithClientID: backfilled GrantedAudience from RequestedAudience for client %s", clientID)
-		}
-		if len(req.GrantedScope) == 0 && len(req.RequestedScope) == 0 {
-			scopes := getScopesFromSession(req)
-			if len(scopes) == 0 && req.Client != nil {
-				scopes = append([]string{}, req.Client.GetScopes()...)
-			}
-			if len(scopes) > 0 {
-				req.RequestedScope = append(fosite.Arguments{}, scopes...)
-				req.GrantedScope = append(fosite.Arguments{}, scopes...)
-				log.Printf("🔧 UnmarshalRequestWithClientID: backfilled GrantedScope from session/client scopes for client %s", clientID)
-			}
-		}
-	}
-
+	backfillSQLiteRequesterGrants(request, clientID)
 	log.Printf("✅ UnmarshalRequestWithClientID: successfully unmarshaled request")
 	return request, nil
 }

@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
-	"encoding/json"
 	"flag"
 
 	"html/template"
@@ -18,8 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-jose/go-jose/v3"
-	"github.com/joho/godotenv"
 	"github.com/ory/fosite/storage"
 	"github.com/ory/fosite/token/jwt"
 	"github.com/sirupsen/logrus"
@@ -35,9 +31,7 @@ import (
 	"oauth2-server/internal/metrics"
 	"oauth2-server/internal/middleware"
 	"oauth2-server/internal/store"
-	"oauth2-server/internal/store/storages"
-	"oauth2-server/internal/store/types"
-	"oauth2-server/internal/utils"
+	"oauth2-server/internal/token"
 	"oauth2-server/pkg/config"
 )
 
@@ -71,7 +65,7 @@ var (
 	authorizationIntrospectionHandler *handlers.AuthorizationIntrospectionHandler
 	discoveryHandler                  *handlers.DiscoveryHandler
 	statusHandler                     *handlers.StatusHandler
-	tokenHandler                      *handlers.TokenHandler
+	tokenHandler                      *token.TokenHandler
 	revokeHandler                     *handlers.RevokeHandler
 	jwksHandler                       *handlers.JWKSHandler
 	healthHandler                     *handlers.HealthHandler
@@ -114,477 +108,47 @@ var UpstreamSessionMap = make(map[string]handlers.UpstreamSessionData)    // pro
 var privilegedClientSecrets = make(map[string]string)
 
 func main() {
-	// Handle command line flags
-	var showVersion = flag.Bool("version", false, "Show version information")
-	var versionShort = flag.Bool("v", false, "Show version information (short)")
-	var showHelp = flag.Bool("help", false, "Show help information")
-	var helpShort = flag.Bool("h", false, "Show help information (short)")
-	var configFile = flag.String("config", "config.yaml", "Path to configuration file")
-	var configShort = flag.String("c", "config.yaml", "Path to configuration file (short)")
-	var dumpConfig = flag.Bool("dump-config", false, "Write effective configuration (file+env) as YAML and exit")
-	var dumpConfigOutput = flag.String("dump-config-output", "-", "Destination for --dump-config (- for stdout)")
-
-	// Custom usage function
-	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "OAuth2 Server\n\n")
-		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options]\n\n", os.Args[0])
-		fmt.Fprintf(flag.CommandLine.Output(), "Options:\n")
-		flag.PrintDefaults()
-		fmt.Fprintf(flag.CommandLine.Output(), "\nEnvironment Variables:\n")
-		fmt.Fprintf(flag.CommandLine.Output(), "  CONFIG_FILE    Path to configuration file (overrides --config/-c)\n")
-		fmt.Fprintf(flag.CommandLine.Output(), "\nExamples:\n")
-		fmt.Fprintf(flag.CommandLine.Output(), "  %s                           # Start server with default config.yaml\n", os.Args[0])
-		fmt.Fprintf(flag.CommandLine.Output(), "  %s --config custom.yaml     # Use custom configuration file\n", os.Args[0])
-		fmt.Fprintf(flag.CommandLine.Output(), "  %s -c custom.yaml           # Same as above (short form)\n", os.Args[0])
-		fmt.Fprintf(flag.CommandLine.Output(), "  %s --version                # Show version information\n", os.Args[0])
-		fmt.Fprintf(flag.CommandLine.Output(), "  %s -v                       # Same as above (short form)\n", os.Args[0])
-		fmt.Fprintf(flag.CommandLine.Output(), "  %s --dump-config            # Print effective config (file+env) as YAML\n", os.Args[0])
-		fmt.Fprintf(flag.CommandLine.Output(), "  %s --dump-config --dump-config-output preserved.yaml\n", os.Args[0])
-	}
-
-	flag.Parse()
-
-	// Check help flags
-	if *showHelp || *helpShort {
+	cli := parseServerFlags()
+	if *cli.showHelp || *cli.helpShort {
 		flag.Usage()
 		return
 	}
-
-	// Check version flags
-	if *showVersion || *versionShort {
-		fmt.Printf("OAuth2 Server\n")
-		fmt.Printf("Version: %s\n", Version)
-		fmt.Printf("Git Commit: %s\n", GitCommit)
-		fmt.Printf("Build Time: %s\n", BuildTime)
+	if *cli.showVersion || *cli.versionShort {
+		printVersion()
 		return
 	}
 
 	log.Printf("🚀 Starting OAuth2 Server v%s (commit: %s)", Version, GitCommit)
+	loadDotEnv()
 
-	//Load .env file if it exists
-	if err := godotenv.Load(); err != nil {
-		log.Printf("DEBUG: No .env file found or error loading: %v", err)
-	}
-
-	// Get config path from flags or environment
-	configPath := *configFile
-	if *configShort != "config.yaml" {
-		configPath = *configShort
-	}
-	if envConfig := os.Getenv("CONFIG_FILE"); envConfig != "" {
-		configPath = envConfig
-	}
-
-	// Load configuration from YAML
-	var err error
-	configuration, err = config.LoadFromPath(configPath)
-	if err != nil {
-		log.Fatalf("❌ Failed to load configuration: %v", err)
-	}
-
-	// Validate configuration
-	if err := configuration.Validate(); err != nil {
-		log.Fatalf("❌ Invalid configuration: %v", err)
-	}
-
-	if *dumpConfig {
-		fmt.Fprintf(os.Stderr, "Writing effective configuration (includes secrets) to %s\n", *dumpConfigOutput)
-		if err := configuration.DumpYAMLToFile(*dumpConfigOutput); err != nil {
-			log.Fatalf("❌ Failed to dump configuration: %v", err)
-		}
+	configPath := resolveConfigPath(cli)
+	mustLoadConfiguration(configPath)
+	if *cli.dumpConfig {
+		dumpConfigAndExit(*cli.dumpConfigOutput)
 		return
 	}
 
-	// Access logging configuration correctly:
-	logLevel := configuration.Logging.Level
-	logFormat := configuration.Logging.Format
-	enableAudit := configuration.Logging.EnableAudit
-
-	// Initialize logger based on config
-	switch logLevel {
-	case "debug":
-		log.SetLevel(logrus.DebugLevel)
-	case "info":
-		log.SetLevel(logrus.InfoLevel)
-	case "warn":
-		log.SetLevel(logrus.WarnLevel)
-	case "error":
-		log.SetLevel(logrus.ErrorLevel)
-	default:
-		log.SetLevel(logrus.InfoLevel)
-	}
-
-	log.Infof("🔧 Log Level set to: %s (current level: %v)", logLevel, log.GetLevel())
-
-	// Set log format
-	if logFormat == "json" {
-		log.SetFormatter(&logrus.JSONFormatter{})
-	} else {
-		log.SetFormatter(&logrus.TextFormatter{
-			FullTimestamp: true,
-		})
-	}
-
-	log.Info("✅ Configuration loaded successfully")
-	log.Infof("🔧 Log Level: %s, Format: %s, Audit: %t", logLevel, logFormat, enableAudit)
-	log.Infof("🔧 Privileged Client ID: %s", configuration.Security.PrivilegedClientID)
-
-	// Initialize secret manager for encrypted storage
-	secretManager = store.NewSecretManager([]byte(configuration.Security.EncryptionKey))
-	log.Info("✅ Secret manager initialized")
-
-	if configuration.IsProxyMode() {
-		log.Info("🔄 Identity Provider Mode: PROXY (upstream provider)")
-		if configuration.UpstreamProvider.ProviderURL != "" {
-			log.Infof("🔗 Upstream OAuth2 Provider configured: %s", configuration.UpstreamProvider.ProviderURL)
-		}
-	} else {
-		log.Info("🏠 Identity Provider Mode: LOCAL (local users)")
-	}
-
-	// Fetch and cache upstream OIDC discovery if upstream provider is configured
-	if configuration.IsProxyMode() && configuration.UpstreamProvider.ProviderURL != "" && configuration.UpstreamProvider.ProviderURL != "https://example.com" {
-		log.Infof("📡 Fetching upstream OIDC discovery from: %s", configuration.UpstreamProvider.ProviderURL+"/.well-known/openid-configuration")
-
-		resp, err := http.Get(configuration.UpstreamProvider.ProviderURL + "/.well-known/openid-configuration")
-		if err != nil {
-			log.Fatalf("❌ Failed to fetch upstream OIDC discovery: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			log.Fatalf("❌ Upstream OIDC discovery returned status: %d", resp.StatusCode)
-		}
-
-		var upstreamMetadata map[string]interface{}
-		if err := json.NewDecoder(resp.Body).Decode(&upstreamMetadata); err != nil {
-			log.Fatalf("❌ Failed to decode upstream OIDC discovery: %v", err)
-		}
-
-		// Store the metadata in the config
-		configuration.UpstreamProvider.Metadata = upstreamMetadata
-
-		log.Debugf("✅ Fetched upstream OIDC discovery with %d metadata fields", len(upstreamMetadata))
-
-		// Auto-register as client with upstream if no credentials provided and registration endpoint exists
-		if configuration.UpstreamProvider.ClientID == "" && configuration.UpstreamProvider.ClientSecret == "" {
-			if registrationEndpoint, ok := upstreamMetadata["registration_endpoint"].(string); ok && registrationEndpoint != "" {
-				log.Info("🔧 No upstream client credentials provided, attempting auto-registration with upstream provider")
-
-				// Get supported scopes, default to openid if not available
-				upstreamScopes := []string{"openid"}
-				if scopesSupported, ok := upstreamMetadata["scopes_supported"].([]interface{}); ok {
-					upstreamScopes = make([]string, len(scopesSupported))
-					for i, scope := range scopesSupported {
-						if scopeStr, ok := scope.(string); ok {
-							upstreamScopes[i] = scopeStr
-						}
-					}
-				}
-
-				registrationRequest := map[string]interface{}{
-					"redirect_uris":              []string{configuration.PublicBaseURL + "/callback"},
-					"client_name":                "OAuth2 Federation OP",
-					"grant_types":                []string{"authorization_code"},
-					"scope":                      strings.Join(upstreamScopes, " "),
-					"response_types":             []string{"code"},
-					"token_endpoint_auth_method": "client_secret_basic",
-				}
-
-				requestBody, err := json.Marshal(registrationRequest)
-				if err != nil {
-					log.Fatalf("❌ Failed to marshal client registration request: %v", err)
-				}
-
-				regReq, err := http.NewRequest("POST", registrationEndpoint, bytes.NewReader(requestBody))
-				if err != nil {
-					log.Fatalf("❌ Failed to create client registration request: %v", err)
-				}
-				regReq.Header.Set("Content-Type", "application/json")
-
-				client := &http.Client{}
-				regResp, err := client.Do(regReq)
-				if err != nil {
-					log.Fatalf("❌ Failed to register client with upstream provider: %v", err)
-				}
-				defer regResp.Body.Close()
-
-				if regResp.StatusCode != http.StatusCreated && regResp.StatusCode != http.StatusOK {
-					log.Fatalf("❌ Upstream client registration failed with status: %d", regResp.StatusCode)
-				}
-
-				var registrationResponse map[string]interface{}
-				if err := json.NewDecoder(regResp.Body).Decode(&registrationResponse); err != nil {
-					log.Fatalf("❌ Failed to decode client registration response: %v", err)
-				}
-
-				if clientID, ok := registrationResponse["client_id"].(string); ok && clientID != "" {
-					configuration.UpstreamProvider.ClientID = clientID
-					log.Printf("✅ Auto-registered client ID: %s", clientID)
-				} else {
-					log.Fatalf("❌ Client registration response missing client_id")
-				}
-
-				if clientSecret, ok := registrationResponse["client_secret"].(string); ok && clientSecret != "" {
-					configuration.UpstreamProvider.ClientSecret = clientSecret
-					log.Printf("✅ Auto-registered client secret")
-				} else {
-					log.Fatalf("❌ Client registration response missing client_secret")
-				}
-
-				log.Printf("✅ Successfully auto-registered as client with upstream provider")
-			} else {
-				log.Printf("⚠️  No upstream client credentials provided and no registration_endpoint found in upstream discovery")
-			}
-		} else {
-			log.Printf("✅ Using provided upstream client credentials")
-		}
-	} else if configuration.UpstreamProvider.ProviderURL == "https://example.com" {
-		log.Printf("⚠️  Upstream provider URL is example placeholder - skipping OIDC discovery fetch")
-	}
-
-	// Initialize metrics collector
-	metricsCollector = metrics.NewMetricsCollector()
-	log.Printf("✅ Metrics collector initialized")
-
-	// Initialize stores based on configuration
-	if configuration.Database.Type == "sqlite" {
-		sqliteStore, err := storages.NewSQLiteStore(configuration.Database.Path, log)
-		if err != nil {
-			log.Fatalf("❌ Failed to initialize SQLite store: %v", err)
-		}
-		dataStore = sqliteStore
-		log.Printf("✅ SQLite store initialized at: %s", configuration.Database.Path)
-	} else if configuration.Database.Type == "postgres" {
-		postgresStore, err := storages.NewPostgresStore(configuration.Database.Path, log)
-		if err != nil {
-			log.Fatalf("❌ Failed to initialize PostgreSQL store: %v", err)
-		}
-		dataStore = postgresStore
-		log.Printf("✅ PostgreSQL store initialized")
-	} else {
-		// Default to memory store
-		memoryStore := storage.NewMemoryStore()
-		dataStore = storages.NewMemoryStoreWrapper(memoryStore, log)
-		log.Printf("✅ Memory store initialized")
-	}
-
-	// Initialize custom storage wrapper
-	customStorage = store.NewCustomStorage(dataStore, log)
-	log.Printf("✅ Custom storage wrapper initialized")
-
-	// Initialize trust anchor handler with the customStorage
-	trustAnchorHandler = handlers.NewTrustAnchorHandler(customStorage, log)
-
-	// Now initialize clients with the hasher BEFORE initializing OAuth2 provider
-	if err := initializeClients(); err != nil {
-		log.Fatalf("❌ Failed to initialize clients: %v", err)
-	}
-
-	// In main() function, after initializing clients
-	if configuration.IsLocalMode() {
-		if err := initializeUsers(); err != nil {
-			log.Fatalf("❌ Failed to initialize users: %v", err)
-		}
-	} else {
-		log.Printf("🔄 Proxy mode: skipping local user initialization")
-	}
-
-	// Initialize attestation manager if attestation is enabled
-	if configuration.Attestation != nil && configuration.Attestation.Enabled {
-		// Load trust anchor certificates from config file
-		trustAnchors, err := attestation.LoadTrustAnchorsFromConfig(configPath)
-		if err != nil {
-			log.Fatalf("❌ Failed to load trust anchors: %v", err)
-		}
-		log.Printf("✅ Loaded %d trust anchors", len(trustAnchors))
-
-		// Store trust anchors in storage so they can be resolved by the trust anchor handler
-		for name, certPEM := range trustAnchors {
-			if err := customStorage.StoreTrustAnchor(context.Background(), name, []byte(certPEM)); err != nil {
-				log.Printf("⚠️ Failed to store trust anchor %s in storage: %v", name, err)
-			} else {
-				log.Printf("✅ Stored trust anchor %s in storage", name)
-			}
-		}
-
-		// Create a wrapper function for dynamic config checking that matches the expected signature
-		dynamicConfigChecker := func(clientID string) (*config.ClientAttestationConfig, bool) {
-			return handlers.GetClientAttestationConfig(context.Background(), clientID, dataStore)
-		}
-
-		// Create a wrapper function for ResolvePath that uses background context
-		resolvePathFunc := func(name string) ([]byte, error) {
-			return trustAnchorHandler.ResolvePath(context.Background(), name)
-		}
-
-		attestationManager = attestation.NewVerifierManager(configuration.Attestation, trustAnchors, log, dynamicConfigChecker, resolvePathFunc)
-		if err := attestationManager.PreloadVerifiers(); err != nil {
-			log.Fatalf("❌ Failed to preload attestation verifiers: %v", err)
-		}
-		log.Printf("✅ Attestation manager initialized with %d clients", len(configuration.Attestation.Clients))
-	}
-
-	// Initialize OAuth2 provider
-	if err := initializeOAuth2Provider(); err != nil {
-		log.Fatalf("❌ Failed to initialize OAuth2 provider: %v", err)
-	}
-
-	if configuration.IsLocalMode() {
-		// Load templates
-		if err := loadTemplates(); err != nil {
-			log.Fatalf("❌ Failed to load templates: %v", err)
-		}
-	}
-
-	// Initialize flows
-	initializeHandlers()
-
-	// Setup routes
-	setupRoutes()
-
-	// Start server
-	// log.Printf("🌐 OAuth2 server starting on port %d", configuration.Server.Port)
-	log.Printf("🏥 Health check: %s/health", configuration.PublicBaseURL)
-	log.Printf("📊 Metrics endpoint: %s/metrics", configuration.PublicBaseURL)
-	log.Printf("📈 Status endpoint: %s/stats", configuration.PublicBaseURL)
-	log.Printf("✅ Server is ready to accept requests")
-
-	if err := http.ListenAndServe(fmt.Sprintf(":%d", configuration.Server.Port), nil); err != nil {
-		log.Fatalf("❌ Server failed to start: %v", err)
-	}
+	configureLogger()
+	initSecretManager()
+	logIdentityMode()
+	maybeFetchUpstreamOIDC()
+	initMetricsAndStores()
+	mustInitClientsAndUsers()
+	maybeInitAttestation(configPath)
+	mustInitOAuth2AndHandlers()
+	startHTTPServer()
 }
 
 func initializeClients() error {
-	// First, load any existing clients from the database
-	if sqliteStore, ok := dataStore.(*storages.SQLiteStore); ok {
-		log.Printf("🔍 Loading existing clients from database...")
-		clients, err := sqliteStore.GetAllClients(context.Background())
-		if err != nil {
-			log.Printf("⚠️ Failed to load clients from database: %v", err)
-		} else {
-			for _, client := range clients {
-				customStorage.Clients[client.GetID()] = client
-				log.Printf("✅ Loaded client from database: %s", client.GetID())
-			}
-			log.Printf("✅ Loaded %d clients from database", len(clients))
-		}
-	}
-
-	// Register each client from configuration (this will overwrite any database clients with the same ID)
+	loadExistingSQLiteClients()
 	for _, client := range configuration.Clients {
-		hashedSecret, err := utils.HashSecret(client.Secret)
-		if err != nil {
-			return fmt.Errorf("failed to hash secret for client %s: %w", client.ID, err)
-		}
-
-		log.Println("Registering client:", client.ID)
-
-		if len(client.Audience) == 0 {
-			client.Audience = []string{client.ID}
-		}
-
-		if client.Public {
-			// Add privileged client to audience for token introspection
-			privilegedID := configuration.Security.PrivilegedClientID
-			if privilegedID != "" {
-				found := false
-				for _, aud := range client.Audience {
-					if aud == privilegedID {
-						found = true
-						break
-					}
-				}
-				if !found {
-					client.Audience = append(client.Audience, privilegedID)
-				}
-			}
-		}
-
-		// Store plain text secret for privileged clients
-		if client.ID == configuration.Security.PrivilegedClientID {
-			privilegedClientSecrets[client.ID] = client.Secret
-			log.Printf("✅ Stored plain text secret for privileged client: %s", client.ID)
-		}
-
-		// Ensure client_credentials grant type is included when in proxy mode
-		grantTypes := client.GrantTypes
-		if configuration.IsProxyMode() {
-			// Check if client_credentials is already in the grant types
-			hasClientCredentials := false
-			for _, gt := range grantTypes {
-				if gt == "client_credentials" {
-					hasClientCredentials = true
-					break
-				}
-			}
-			if !hasClientCredentials {
-				grantTypes = append(grantTypes, "client_credentials")
-				log.Printf("✅ Added client_credentials grant type to pre-configured client %s for proxy mode", client.ID)
-			}
-		}
-
-		authMethod := client.TokenEndpointAuthMethod
-		if authMethod == "" {
-			if client.Public {
-				authMethod = "none"
-			} else {
-				authMethod = "client_secret_basic"
-			}
-		}
-		signingAlg := client.TokenEndpointAuthSigningAlgorithm
-		if signingAlg == "" {
-			switch authMethod {
-			case "client_secret_jwt":
-				signingAlg = "HS256"
-			case "private_key_jwt":
-				signingAlg = "RS256"
-			}
-		}
-		var jwksSet *jose.JSONWebKeySet
-		if client.Jwks != "" {
-			parsed, err := auth.ParseClientJWKS(json.RawMessage(client.Jwks))
-			if err != nil {
-				log.Printf("⚠️ Invalid jwks for client %s: %v", client.ID, err)
-			} else {
-				jwksSet = parsed
-			}
-		}
-
-		newClient := &types.CustomClient{
-			DefaultClient: &fosite.DefaultClient{
-				ID:            client.ID,
-				Secret:        hashedSecret,
-				RedirectURIs:  client.RedirectURIs,
-				GrantTypes:    grantTypes,
-				ResponseTypes: client.ResponseTypes,
-				Scopes:        client.Scopes,
-				Audience:      client.Audience,
-				Public:        client.Public,
-			},
-			Claims:                            client.Claims,
-			ForceAuthentication:               client.ForceAuthentication,
-			ForceConsent:                      client.ForceConsent,
-			JSONWebKeysURI:                    client.JwksURI,
-			JSONWebKeys:                       jwksSet,
-			TokenEndpointAuthMethod:           authMethod,
-			TokenEndpointAuthSigningAlgorithm: signingAlg,
-		}
-
-		customStorage.Clients[client.ID] = newClient
-		// Also persist to underlying storage for SQLite
-		if err := customStorage.CreateClient(context.Background(), newClient); err != nil {
-			log.Printf("⚠️ Failed to persist client %s to storage: %v", client.ID, err)
+		if err := registerConfiguredClient(client); err != nil {
+			return err
 		}
 	}
-
 	log.Printf("✅ Stores initialized with %d clients", len(customStorage.Clients))
-
-	// Update metrics with initial client count
 	metricsCollector.UpdateRegisteredClients(float64(len(customStorage.Clients)))
-
 	return nil
-
 }
 
 // Add this function to initialize users
@@ -732,7 +296,7 @@ func initializeHandlers() {
 
 	// Initialize OAuth2 flow handlers
 	authorizeHandler = handlers.NewAuthorizeHandler(oauth2Provider, configuration, log, metricsCollector, customStorage, &UpstreamSessionMap)
-	tokenHandler = handlers.NewTokenHandler(oauth2Provider, configuration, log, metricsCollector, attestationManager, customStorage, secretManager, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, &deviceCodeToUpstreamMap, &accessTokenToIssuerStateMap, AccessTokenStrategy, RefreshTokenStrategy, jwtSigner)
+	tokenHandler = token.NewTokenHandler(oauth2Provider, configuration, log, metricsCollector, attestationManager, customStorage, secretManager, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, &deviceCodeToUpstreamMap, &accessTokenToIssuerStateMap, AccessTokenStrategy, RefreshTokenStrategy, jwtSigner)
 	introspectionHandler = handlers.NewIntrospectionHandler(oauth2Provider, configuration, log, attestationManager, dataStore, secretManager, assertionVerifier, privilegedClientSecrets, &accessTokenToIssuerStateMap)
 	authorizationIntrospectionHandler = handlers.NewAuthorizationIntrospectionHandler(oauth2Provider, configuration, log, dataStore, secretManager, privilegedClientSecrets, &accessTokenToIssuerStateMap)
 	revokeHandler = handlers.NewRevokeHandler(oauth2Provider, log)

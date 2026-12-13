@@ -140,138 +140,139 @@ func (h *DeviceCodeHandler) handleLocalDeviceAuthorization(w http.ResponseWriter
 }
 func (h *DeviceCodeHandler) handleProxyDeviceAuthorization(w http.ResponseWriter, r *http.Request) {
 	h.Logger.Printf("🔄 [PROXY-DEVICE] Starting proxy device authorization request: %s", r.URL.String())
+	clientID, deviceAuthEndpoint, ok := h.prepareProxyDeviceRequest(w, r)
+	if !ok {
+		return
+	}
+	scopeParam := h.resolveProxyDeviceScope(r, clientID)
+	upstreamResp, ok := h.callUpstreamDeviceAuthorization(w, deviceAuthEndpoint, scopeParam)
+	if !ok {
+		return
+	}
+	h.storeAndWriteProxyDeviceResponse(w, r, scopeParam, upstreamResp)
+}
 
+func (h *DeviceCodeHandler) prepareProxyDeviceRequest(w http.ResponseWriter, r *http.Request) (clientID, deviceAuthEndpoint string, ok bool) {
 	if h.Config.UpstreamProvider.Metadata == nil {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Upstream provider metadata not configured")
 		h.writeErrorResponse(w, "server_error", "upstream provider not configured")
-		return
+		return "", "", false
 	}
-
-	// Parse the form to get client_id and scope
 	if err := r.ParseForm(); err != nil {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Failed to parse form: %v", err)
 		h.writeErrorResponse(w, "invalid_request", "failed to parse form")
-		return
+		return "", "", false
 	}
-
-	clientID := r.Form.Get("client_id")
-
+	clientID = r.Form.Get("client_id")
 	if clientID == "" {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Missing client_id")
 		h.writeErrorResponse(w, "invalid_request", "missing client_id")
-		return
+		return "", "", false
 	}
-
 	h.Logger.Printf("👤 [PROXY-DEVICE] Client ID: %s", clientID)
-
-	// Validate client exists
 	if _, err := h.Storage.GetClient(r.Context(), clientID); err != nil {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Unknown client: %s", clientID)
 		h.writeErrorResponse(w, "invalid_client", "unknown client")
-		return
+		return "", "", false
 	}
-
-	// Get upstream device_authorization_endpoint
-	deviceAuthEndpoint, ok := h.Config.UpstreamProvider.Metadata["device_authorization_endpoint"].(string)
+	deviceAuthEndpoint, ok = h.Config.UpstreamProvider.Metadata["device_authorization_endpoint"].(string)
 	if !ok || deviceAuthEndpoint == "" {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Upstream device_authorization_endpoint not available")
 		h.writeErrorResponse(w, "server_error", "upstream device_authorization_endpoint not available")
-		return
+		return "", "", false
 	}
-
 	h.Logger.Printf("🔗 [PROXY-DEVICE] Upstream device auth endpoint: %s", deviceAuthEndpoint)
+	return clientID, deviceAuthEndpoint, true
+}
 
-	// Prepare upstream request
+func (h *DeviceCodeHandler) resolveProxyDeviceScope(r *http.Request, clientID string) string {
+	scopeParam := r.Form.Get("scope")
+	if scopeParam != "" {
+		return scopeParam
+	}
+	client, err := h.Storage.GetClient(r.Context(), clientID)
+	if err != nil {
+		h.Logger.Printf("🔍 [PROXY-DEVICE] No scope provided and failed to get client, using default: %s", "openid")
+		return "openid"
+	}
+	clientScopes := client.GetScopes()
+	if len(clientScopes) > 0 {
+		scopeParam = strings.Join(clientScopes, " ")
+		h.Logger.Printf("🔍 [PROXY-DEVICE] No scope provided, using client's registered scopes: %s", scopeParam)
+		return scopeParam
+	}
+	h.Logger.Printf("🔍 [PROXY-DEVICE] No scope provided and client has no registered scopes, using default: %s", "openid")
+	return "openid"
+}
+
+func (h *DeviceCodeHandler) callUpstreamDeviceAuthorization(w http.ResponseWriter, deviceAuthEndpoint, scopeParam string) (map[string]interface{}, bool) {
 	upstreamForm := make(url.Values)
 	upstreamForm.Set("client_id", h.Config.UpstreamProvider.ClientID)
-
-	// Handle scope parameter - use client's registered scopes if none provided
-	scopeParam := r.Form.Get("scope")
-	if scopeParam == "" {
-		// No scope provided, use client's registered scopes
-		if client, err := h.Storage.GetClient(r.Context(), clientID); err == nil {
-			clientScopes := client.GetScopes()
-			if len(clientScopes) > 0 {
-				scopeParam = strings.Join(clientScopes, " ")
-				h.Logger.Printf("🔍 [PROXY-DEVICE] No scope provided, using client's registered scopes: %s", scopeParam)
-			} else {
-				// Fallback to openid if client has no scopes
-				scopeParam = "openid"
-				h.Logger.Printf("🔍 [PROXY-DEVICE] No scope provided and client has no registered scopes, using default: %s", scopeParam)
-			}
-		} else {
-			// Fallback to openid if we can't get client
-			scopeParam = "openid"
-			h.Logger.Printf("🔍 [PROXY-DEVICE] No scope provided and failed to get client, using default: %s", scopeParam)
-		}
-	}
 	upstreamForm.Set("scope", scopeParam)
-
 	h.Logger.Printf("📤 [PROXY-DEVICE] Forwarding to upstream with client_id: %s", h.Config.UpstreamProvider.ClientID)
-
 	req, err := http.NewRequest("POST", deviceAuthEndpoint, strings.NewReader(upstreamForm.Encode()))
 	if err != nil {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Failed to create upstream request: %v", err)
 		h.writeErrorResponse(w, "server_error", "failed to create upstream request")
-		return
+		return nil, false
 	}
-
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if h.Config.UpstreamProvider.ClientSecret != "" {
 		req.SetBasicAuth(h.Config.UpstreamProvider.ClientID, h.Config.UpstreamProvider.ClientSecret)
 	}
-
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Upstream request failed: %v", err)
 		h.writeErrorResponse(w, "server_error", "upstream request failed")
-		return
+		return nil, false
 	}
 	defer resp.Body.Close()
+	return h.parseUpstreamDeviceAuthorization(w, resp)
+}
 
+func (h *DeviceCodeHandler) parseUpstreamDeviceAuthorization(w http.ResponseWriter, resp *http.Response) (map[string]interface{}, bool) {
 	h.Logger.Printf("📥 [PROXY-DEVICE] Upstream response status: %d", resp.StatusCode)
-
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Failed to read upstream response: %v", err)
 		h.writeErrorResponse(w, "server_error", "failed to read upstream response")
-		return
+		return nil, false
 	}
-
 	if resp.StatusCode != http.StatusOK {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Upstream returned error status: %d, body: %s", resp.StatusCode, string(respBody))
 		w.WriteHeader(resp.StatusCode)
 		w.Write(respBody)
-		return
+		return nil, false
 	}
-
-	// Parse upstream response
 	var upstreamResp map[string]interface{}
 	if err := json.Unmarshal(respBody, &upstreamResp); err != nil {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Failed to parse upstream response: %v", err)
 		h.writeErrorResponse(w, "server_error", "failed to parse upstream response")
-		return
+		return nil, false
 	}
-
-	upstreamDeviceCode, ok := upstreamResp["device_code"].(string)
-	if !ok || upstreamDeviceCode == "" {
+	if !upstreamDeviceCodesPresent(upstreamResp) {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Upstream response missing device_code")
 		h.writeErrorResponse(w, "server_error", "upstream response missing device_code")
-		return
+		return nil, false
 	}
-
-	upstreamUserCode, ok := upstreamResp["user_code"].(string)
-	if !ok || upstreamUserCode == "" {
+	if userCode, ok := upstreamResp["user_code"].(string); !ok || userCode == "" {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Upstream response missing user_code")
 		h.writeErrorResponse(w, "server_error", "upstream response missing user_code")
-		return
+		return nil, false
 	}
+	return upstreamResp, true
+}
 
+func upstreamDeviceCodesPresent(upstreamResp map[string]interface{}) bool {
+	deviceCode, ok := upstreamResp["device_code"].(string)
+	return ok && deviceCode != ""
+}
+
+func (h *DeviceCodeHandler) storeAndWriteProxyDeviceResponse(w http.ResponseWriter, r *http.Request, scopeParam string, upstreamResp map[string]interface{}) {
+	upstreamDeviceCode := upstreamResp["device_code"].(string)
+	upstreamUserCode := upstreamResp["user_code"].(string)
 	h.Logger.Printf("🔄 [PROXY-DEVICE] Received upstream codes - device: %s..., user: %s", upstreamDeviceCode[:10], upstreamUserCode)
-
-	// For proxy mode, we don't need to create a Fosite device request since we're just forwarding
-	// Generate proxy device code directly
 	proxyDeviceCode, err := generateRandomString(32)
 	if err != nil {
 		h.Logger.Errorf("❌ [PROXY-DEVICE] Failed to generate proxy device code: %v", err)
@@ -279,37 +280,27 @@ func (h *DeviceCodeHandler) handleProxyDeviceAuthorization(w http.ResponseWriter
 		return
 	}
 	h.Logger.Printf("✅ [PROXY-DEVICE] Generated proxy device code: %s...", proxyDeviceCode[:10])
-
-	// Store mapping from proxy device code to upstream device code
 	(*h.DeviceCodeToUpstreamMap)[proxyDeviceCode] = DeviceCodeMapping{
 		UpstreamDeviceCode: upstreamDeviceCode,
 		Scope:              scopeParam,
 	}
-
-	// Create session data for device flow - use upstream user code as session ID
 	sessionID := upstreamUserCode
 	(*h.UpstreamSessionMap)[sessionID] = UpstreamSessionData{
 		UpstreamDeviceCode:      upstreamDeviceCode,
 		UpstreamUserCode:        upstreamUserCode,
 		ProxyDeviceCode:         proxyDeviceCode,
-		ProxyUserCode:           upstreamUserCode, // Use upstream user code directly
+		ProxyUserCode:           upstreamUserCode,
 		Scope:                   scopeParam,
 		UpstreamVerificationURI: deviceVerificationURL(upstreamResp, upstreamUserCode),
 	}
-
 	h.Logger.Printf("✅ [PROXY-DEVICE] Stored mappings for session: %s", sessionID)
-
-	// Modify response to use proxy device code but upstream user code
 	upstreamResp["device_code"] = proxyDeviceCode
-	upstreamResp["user_code"] = upstreamUserCode // Return upstream user code directly
+	upstreamResp["user_code"] = upstreamUserCode
 	upstreamResp["verification_uri"] = h.Config.GetEffectiveBaseURL(r) + "/device"
 	upstreamResp["verification_uri_complete"] = h.Config.GetEffectiveBaseURL(r) + "/device?user_code=" + upstreamUserCode
-
-	// Return modified response
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(upstreamResp)
-
 	h.Logger.Printf("✅ [PROXY-DEVICE] Proxy device authorization completed")
 }
 

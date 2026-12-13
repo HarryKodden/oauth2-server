@@ -32,91 +32,75 @@ func NewVerifierFactory(config *config.AttestationConfig, trustAnchorFiles map[s
 
 // CreateVerifier creates an attestation verifier for the specified client and method
 func (f *VerifierFactory) CreateVerifier(clientID, method string) (interface{}, error) {
-	// Find client configuration
-	var clientConfig *config.ClientAttestationConfig
-	for _, client := range f.config.Clients {
-		if client.ClientID == clientID {
-			clientConfig = &client
-			break
-		}
-	}
-
+	clientConfig := f.findClientAttestationConfig(clientID)
 	if clientConfig == nil {
 		return nil, fmt.Errorf("no attestation configuration found for client: %s", clientID)
 	}
-
-	// Check if the method is allowed for this client
-	methodAllowed := false
-	for _, allowedMethod := range clientConfig.AllowedMethods {
-		if allowedMethod == method {
-			methodAllowed = true
-			break
-		}
-	}
-
-	if !methodAllowed {
+	if !clientAllowsMethod(clientConfig, method) {
 		return nil, fmt.Errorf("attestation method %s not allowed for client %s", method, clientID)
 	}
 
-	// Create verifier based on method
 	switch method {
 	case "attest_jwt_client_auth":
-		// Load trust anchor certificates
-		var certPEMs []string
-		for _, anchorName := range clientConfig.TrustAnchors {
-			var certPEM string
-			var exists bool
-
-			// First try static trust anchors
-			if certPEM, exists = f.trustAnchors[anchorName]; !exists {
-				// Try to load dynamically
-				if f.trustAnchorResolver != nil {
-					data, err := f.trustAnchorResolver(anchorName)
-					if err == nil {
-						certPEM = string(data)
-						exists = true
-					}
-				}
-			}
-
-			if !exists {
-				return nil, fmt.Errorf("trust anchor not found: %s", anchorName)
-			}
-
-			certPEMs = append(certPEMs, certPEM)
+		certPEMs, err := f.loadTrustAnchorPEMs(clientConfig.TrustAnchors)
+		if err != nil {
+			return nil, err
 		}
 		return NewJWTVerifier(clientID, certPEMs, f.logger)
-
 	case "attest_tls_client_auth":
-		// Load trust anchor certificates
-		var certPEMs []string
-		for _, anchorName := range clientConfig.TrustAnchors {
-			var certPEM string
-			var exists bool
-
-			// First try static trust anchors
-			if certPEM, exists = f.trustAnchors[anchorName]; !exists {
-				// Try to load dynamically
-				if f.trustAnchorResolver != nil {
-					data, err := f.trustAnchorResolver(anchorName)
-					if err == nil {
-						certPEM = string(data)
-						exists = true
-					}
-				}
-			}
-
-			if !exists {
-				return nil, fmt.Errorf("trust anchor not found: %s", anchorName)
-			}
-
-			certPEMs = append(certPEMs, certPEM)
+		certPEMs, err := f.loadTrustAnchorPEMs(clientConfig.TrustAnchors)
+		if err != nil {
+			return nil, err
 		}
 		return NewTLSVerifier(clientID, certPEMs)
-
 	default:
 		return nil, fmt.Errorf("unsupported attestation method: %s", method)
 	}
+}
+
+func (f *VerifierFactory) findClientAttestationConfig(clientID string) *config.ClientAttestationConfig {
+	for _, client := range f.config.Clients {
+		if client.ClientID == clientID {
+			cfg := client
+			return &cfg
+		}
+	}
+	return nil
+}
+
+func clientAllowsMethod(clientConfig *config.ClientAttestationConfig, method string) bool {
+	for _, allowedMethod := range clientConfig.AllowedMethods {
+		if allowedMethod == method {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *VerifierFactory) loadTrustAnchorPEMs(anchorNames []string) ([]string, error) {
+	var certPEMs []string
+	for _, anchorName := range anchorNames {
+		certPEM, exists := f.resolveTrustAnchorPEM(anchorName)
+		if !exists {
+			return nil, fmt.Errorf("trust anchor not found: %s", anchorName)
+		}
+		certPEMs = append(certPEMs, certPEM)
+	}
+	return certPEMs, nil
+}
+
+func (f *VerifierFactory) resolveTrustAnchorPEM(anchorName string) (string, bool) {
+	if certPEM, exists := f.trustAnchors[anchorName]; exists {
+		return certPEM, true
+	}
+	if f.trustAnchorResolver == nil {
+		return "", false
+	}
+	data, err := f.trustAnchorResolver(anchorName)
+	if err != nil {
+		return "", false
+	}
+	return string(data), true
 }
 
 // GetSupportedMethods returns the supported attestation methods for a client

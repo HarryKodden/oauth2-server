@@ -1,0 +1,8 @@
+---
+description: Allow full-repo edits and verification in oauth2-server
+alwaysApply: true
+---
+
+# Agent edits
+
+This repository is fully in scope. Edit any file needed for the task, run tests, and do not treat sibling-workspace location as a reason to skip changes.

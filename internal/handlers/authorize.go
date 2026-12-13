@@ -7,14 +7,12 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
-	"oauth2-server/internal/cimd"
 	"oauth2-server/internal/metrics"
 	"oauth2-server/internal/store"
 	"oauth2-server/internal/store/types"
 	"oauth2-server/internal/utils"
 	"oauth2-server/pkg/config"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -50,19 +48,15 @@ func NewAuthorizeHandler(oauth2Provider fosite.OAuth2Provider, configuration *co
 func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Log.Printf("🚀 [AUTH-HANDLER] Authorization request received: %s %s", r.Method, r.URL.String())
 
-	// Handle POST requests - check if this is a Pushed Authorization Request (PAR)
+	if r.Method == http.MethodPost && h.isPushedAuthorizeRequest(r) {
+		h.Log.Printf("🚀 [PUSHED-AUTHORIZE-REQUEST-HANDLER] Pushed Authorization Request detected")
+		h.handlePushedAuthorizeRequest(w, r)
+		return
+	}
 	if r.Method == http.MethodPost {
-		// Check if this is a PAR request by looking for OAuth2 parameters in POST body
-		if h.isPushedAuthorizeRequest(r) {
-			h.Log.Printf("🚀 [PUSHED-AUTHORIZE-REQUEST-HANDLER] Pushed Authorization Request detected")
-			h.handlePushedAuthorizeRequest(w, r)
-			return
-		}
-		// Otherwise, treat as login form submission (parameters in query string)
 		h.Log.Printf("🔐 [AUTH-HANDLER] Login form submission detected, proceeding with authorization")
 	}
 
-	// Handle GET requests and login form submissions as normal authorization
 	if r.Method != http.MethodGet && r.Method != http.MethodPost && r.Method != http.MethodHead {
 		h.Log.Errorf("❌ [AUTH-HANDLER] Invalid method: %s", r.Method)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -70,8 +64,6 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.Log.Printf("🔍 IsProxyMode: %t, ProviderURL: %s", h.Configuration.IsProxyMode(), h.Configuration.UpstreamProvider.ProviderURL)
-
-	// Check if proxy mode is enabled
 	if h.Configuration.IsProxyMode() {
 		h.Log.Printf("🔄 [AUTH-HANDLER] Proxy mode detected, calling handleProxyAuthorize")
 		h.handleProxyAuthorize(w, r)
@@ -79,385 +71,7 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.Log.Printf("🏠 [AUTH-HANDLER] Local mode, proceeding with regular authorization")
-
-	// Add panic recovery to catch any internal fosite panics
-	defer func() {
-		if rec := recover(); rec != nil {
-			h.Log.Errorf("🚨 PANIC in authorization handler: %v", rec)
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-		}
-	}()
-
-	// This context will be passed to all methods.
-	ctx := r.Context()
-
-	h.Log.Printf("🔍 Authorization request: %s %s", r.Method, r.URL.String())
-
-	// Parse form data before creating authorize request
-	r.ParseForm()
-
-	// CIMD: If enabled and client_id looks like a CIMD URL, attempt to auto-register
-	if h.Configuration.CIMD.Enabled {
-		clientID := r.Form.Get("client_id")
-		if clientID != "" && cimd.IsCIMDClientID(clientID, h.Configuration) {
-			h.Log.Printf("🔍 CIMD: Detected CIMD client_id: %s", clientID)
-			// AlwaysRetrieved: try to re-retrieve metadata even if client exists
-			if h.Configuration.CIMD.AlwaysRetrieved {
-				h.Log.Printf("🔄 CIMD: AlwaysRetrieved enabled, attempting to re-fetch and register metadata for %s", clientID)
-				if _, err := cimd.RegisterClientFromMetadata(ctx, h.Configuration, h.Storage, clientID); err != nil {
-					h.Log.Warnf("⚠️ CIMD: Failed to re-retrieve metadata for %s: %v", clientID, err)
-					// Continue - do not fail authorization request on metadata refresh errors
-				} else {
-					h.Log.Printf("✅ CIMD: Re-retrieved and updated metadata for %s", clientID)
-				}
-			} else if _, err := h.Storage.GetClient(ctx, clientID); err != nil {
-				h.Log.Printf("🔄 CIMD: Client %s not found, attempting to fetch and register metadata", clientID)
-				if _, err := cimd.RegisterClientFromMetadata(ctx, h.Configuration, h.Storage, clientID); err != nil {
-					h.Log.Errorf("❌ CIMD: Failed to register client from metadata %s: %v", clientID, err)
-					h.OAuth2Provider.WriteAuthorizeError(ctx, w, nil, fosite.ErrInvalidClient.WithHint("Failed to register client metadata"))
-					return
-				}
-				h.Log.Printf("✅ CIMD: Registered client %s from metadata", clientID)
-			}
-		}
-	}
-
-	// For GET requests, also populate form with query parameters since Fosite expects them in r.Form
-	if r.Method == "GET" {
-		for key, values := range r.URL.Query() {
-			if _, exists := r.Form[key]; !exists {
-				r.Form[key] = values
-			}
-		}
-	}
-
-	// Handle PAR (Pushed Authorization Request) - if request_uri is provided, load stored parameters
-	requestURI := r.Form.Get("request_uri")
-	if requestURI != "" {
-		h.Log.Printf("🔍 [PAR] Handling request_uri: %s", requestURI)
-
-		// Retrieve the stored PAR request
-		parRequest, err := h.Storage.GetPARRequest(ctx, requestURI)
-		if err != nil {
-			h.Log.Errorf("❌ [PAR] Failed to retrieve PAR request: %v", err)
-			http.Error(w, "Invalid or expired request_uri", http.StatusBadRequest)
-			return
-		}
-
-		// Validate client_id matches
-		clientID := r.Form.Get("client_id")
-		if clientID != "" && clientID != parRequest.ClientID {
-			h.Log.Errorf("❌ [PAR] Client ID mismatch: expected %s, got %s", parRequest.ClientID, clientID)
-			http.Error(w, "client_id does not match the pushed authorization request", http.StatusBadRequest)
-			return
-		}
-
-		h.Log.Printf("✅ [PAR] Retrieved stored parameters for client %s", parRequest.ClientID)
-
-		// Merge stored parameters with current request parameters
-		// Stored parameters take precedence over URL parameters, but allow overrides for certain parameters
-		for key, value := range parRequest.Parameters {
-			if _, exists := r.Form[key]; !exists {
-				r.Form[key] = []string{value}
-				h.Log.Printf("🔄 [PAR] Added stored parameter: %s = %s", key, value)
-			} else {
-				h.Log.Printf("🔄 [PAR] Parameter %s already present in request, keeping request value", key)
-			}
-		}
-
-		// Set client_id from stored request if not provided
-		if clientID == "" {
-			r.Form.Set("client_id", parRequest.ClientID)
-			h.Log.Printf("🔄 [PAR] Set client_id from stored request: %s", parRequest.ClientID)
-		}
-
-		// Clean up the used PAR request (but not for HEAD requests - they should not have side effects)
-		if r.Method != http.MethodHead {
-			if err := h.Storage.DeletePARRequest(ctx, requestURI); err != nil {
-				h.Log.Warnf("⚠️ [PAR] Failed to delete used PAR request: %v", err)
-			} else {
-				h.Log.Printf("✅ [PAR] Deleted used PAR request: %s", requestURI)
-			}
-		} else {
-			h.Log.Printf("🔍 [PAR] Skipping PAR deletion for HEAD request")
-		}
-	}
-
-	h.Log.Printf("🔍 Form values: %v", r.Form)
-
-	// Let's create an AuthorizeRequest object!
-	// It will analyze the request and extract important information like scopes, response type and others.
-	ar, err := h.OAuth2Provider.NewAuthorizeRequest(ctx, r)
-	if err != nil {
-		h.Log.Errorf("❌ Error occurred in NewAuthorizeRequest: %v", err)
-		if h.Metrics != nil {
-			h.Metrics.RecordAuthRequest("unknown", "unknown", "error")
-		}
-		h.OAuth2Provider.WriteAuthorizeError(ctx, w, ar, err)
-		return
-	}
-
-	prompt := r.Form.Get("prompt")
-	if prompt == "" {
-		prompt = r.URL.Query().Get("prompt")
-	}
-	promptValues := strings.Fields(prompt)
-	promptNone := false
-	promptLogin := false
-	for _, p := range promptValues {
-		switch p {
-		case "none":
-			promptNone = true
-		case "login":
-			promptLogin = true
-		}
-	}
-	maxAge := int64(-1)
-	if maxAgeStr := r.Form.Get("max_age"); maxAgeStr == "" {
-		maxAgeStr = r.URL.Query().Get("max_age")
-		if maxAgeStr != "" {
-			if v, err := strconv.ParseInt(maxAgeStr, 10, 64); err == nil {
-				maxAge = v
-			}
-		}
-	} else if v, err := strconv.ParseInt(maxAgeStr, 10, 64); err == nil {
-		maxAge = v
-	}
-
-	username := r.PostForm.Get("username")
-	existingLogin := h.readBrowserLoginSession(r)
-	authTime := time.Time{}
-	var authenticatedUser *config.UserConfig
-
-	if username != "" {
-		// Interactive login form submission
-		for i := range h.Configuration.Users {
-			if h.Configuration.Users[i].Username == username {
-				authenticatedUser = &h.Configuration.Users[i]
-				break
-			}
-		}
-		if authenticatedUser == nil {
-			h.Log.Errorf("❌ Invalid username: %s", username)
-			h.showAuthorizationTemplate(w, r, ar, "Invalid username or password", false)
-			return
-		}
-		authTime = time.Now().UTC()
-		h.writeBrowserLoginSession(w, authenticatedUser.ID, authenticatedUser.Username, authTime)
-		h.Log.Printf("✅ User authenticated: %s (id=%s)", authenticatedUser.Username, authenticatedUser.ID)
-	} else if existingLogin != nil && !promptLogin && (maxAge < 0 || time.Since(existingLogin.AuthTime) <= time.Duration(maxAge)*time.Second) {
-		// Cookie SSO — reuse prior authentication (required for prompt=none / id_token_hint)
-		for i := range h.Configuration.Users {
-			if h.Configuration.Users[i].Username == existingLogin.Username || h.Configuration.Users[i].ID == existingLogin.UserID {
-				authenticatedUser = &h.Configuration.Users[i]
-				break
-			}
-		}
-		if authenticatedUser != nil {
-			authTime = existingLogin.AuthTime
-			h.Log.Printf("✅ Browser SSO session for %s (auth_time=%s)", authenticatedUser.Username, authTime.Format(time.RFC3339))
-		}
-	}
-
-	if authenticatedUser == nil {
-		if promptNone {
-			h.Log.Printf("⚠️ prompt=none but no authenticated browser session — login_required")
-			h.OAuth2Provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrLoginRequired)
-			return
-		}
-		// Show login form (also for prompt=login / max_age expiry)
-		h.showAuthorizationTemplate(w, r, ar, "", false)
-		return
-	}
-
-	// Grant requested scopes
-	scopeParam := r.Form.Get("scope")
-	if scopeParam != "" {
-		scopes := strings.Split(scopeParam, " ")
-		for _, scope := range scopes {
-			if scope != "" {
-				ar.GrantScope(scope)
-			}
-		}
-	} else {
-		// Default to openid scope
-		ar.GrantScope("openid")
-	}
-
-	// OIDC "sub" must be the stable user ID (same value UserInfo returns).
-	subject := authenticatedUser.ID
-	if subject == "" {
-		subject = authenticatedUser.Username
-	}
-
-	// Now that the user is authorized, we set up a session using the proper newSession helper:
-	clientID := ar.GetClient().GetID()
-	mySessionData := userSession(h.Configuration.PublicBaseURL, subject, authenticatedUser.Username, []string{clientID}, authTime, ar.GetRequestedAt())
-
-	// OIDC: nonce must be in ID Token claims when present on the authorize request
-	nonce := r.Form.Get("nonce")
-	if nonce == "" {
-		nonce = r.URL.Query().Get("nonce")
-	}
-	if nonce != "" {
-		mySessionData.Claims.Nonce = nonce
-	}
-
-	// Claims.Extra is mirrored into the ID token — stripIDTokenInternalClaims removes
-	// server-only keys before minting. Do not store these in Headers.Extra (JWT header).
-	if mySessionData.Claims.Extra == nil {
-		mySessionData.Claims.Extra = make(map[string]interface{})
-	}
-	mySessionData.Claims.Extra["granted_scopes"] = ar.GetGrantedScopes()
-
-	// RFC 9449 §10: bind authorization code to DPoP key when dpop_jkt / DPoP proof provided
-	if h.Configuration.DPoP != nil && h.Configuration.DPoP.Enabled {
-		if jkt, err := extractAuthorizeDPoPJKT(r); err != nil {
-			h.Log.Errorf("❌ Invalid DPoP binding on authorize: %v", err)
-			http.Error(w, "Invalid DPoP proof", http.StatusBadRequest)
-			return
-		} else if jkt != "" {
-			mySessionData.Claims.Extra["dpop_jkt"] = jkt
-			h.Log.Printf("✅ Stored dpop_jkt authorization binding: %s", jkt)
-		}
-	}
-
-	// oidcc-claims-essential asks for userinfo name via claims= without profile scope.
-	// Grant profile so UserInfo includes name; ID token stays free of profile claims.
-	if claimsParam := r.Form.Get("claims"); claimsRequestsUserInfoProfile(claimsParam) {
-		ar.GrantScope("profile")
-		mySessionData.Claims.Extra["granted_scopes"] = ar.GetGrantedScopes()
-		h.Log.Printf("✅ Granted profile scope from essential userinfo claims request")
-	}
-
-	issuerState := r.Form.Get("issuer_state")
-	if issuerState == "" {
-		issuerState = r.URL.Query().Get("issuer_state")
-	}
-	if issuerState != "" {
-		mySessionData.Claims.Extra["issuer_state"] = issuerState
-		h.Log.Printf("🔍 Stored issuer state in session: %s", issuerState)
-	}
-
-	// Debug: Log session creation
-	h.Log.Printf("✅ Created session for user: %s", username)
-	h.Log.Printf("🔍 Session subject: %s", mySessionData.Claims.Subject)
-	h.Log.Printf("🔍 Session issuer: %s", mySessionData.Claims.Issuer)
-
-	// When using the HMACSHA strategy you must use something that implements the HMACSessionContainer.
-	// It brings you the power of overriding the default values.
-	//
-	// mySessionData.HMACSession = &strategy.HMACSession{
-	//	AccessTokenExpiry: time.Now().Add(time.Day),
-	//	AuthorizeCodeExpiry: time.Now().Add(time.Day),
-	// }
-
-	// If you're using the JWT strategy, there's currently no distinction between access token and authorize code claims.
-	// Therefore, you both access token and authorize code will have the same "exp" claim. If this is something you
-	// need let us know on github.
-	//
-	// mySessionData.JWTClaims.ExpiresAt = time.Now().Add(time.Day)
-
-	// It's also wise to check the requested scopes, e.g.:
-	// if ar.GetRequestedScopes().Has("admin") {
-	//     http.Error(w, "you're not allowed to do that", http.StatusForbidden)
-	//     return
-	// }
-
-	h.Log.Printf("🔍 About to create authorization response...")
-	h.Log.Printf("🔍 Granted scopes: %v", ar.GetGrantedScopes())
-	h.Log.Printf("🔍 Session subject: %s", mySessionData.Claims.Subject)
-	h.Log.Printf("🔍 Session issuer: %s", mySessionData.Claims.Issuer)
-
-	// Add very detailed debugging before NewAuthorizeResponse
-	h.Log.Printf("🔍 Debugging session data before NewAuthorizeResponse:")
-	h.Log.Printf("🔍 Session type: %T", mySessionData)
-	h.Log.Printf("🔍 Session Claims: %+v", mySessionData.Claims)
-	h.Log.Printf("🔍 Session Headers: %+v", mySessionData.Headers)
-	h.Log.Printf("🔍 Authorization request details:")
-	h.Log.Printf("🔍 AR Client: %+v", ar.GetClient())
-	h.Log.Printf("🔍 AR ResponseTypes: %+v", ar.GetResponseTypes())
-	h.Log.Printf("🔍 AR GrantedScopes: %+v", ar.GetGrantedScopes())
-	h.Log.Printf("🔍 AR RequestedScopes: %+v", ar.GetRequestedScopes())
-	h.Log.Printf("🔍 AR RedirectURI: %s", ar.GetRedirectURI())
-
-	// Try with enhanced error capture
-	var response fosite.AuthorizeResponder
-	var authErr error
-	func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				h.Log.Errorf("🚨 PANIC in NewAuthorizeResponse: %v", rec)
-				authErr = fosite.ErrServerError.WithHint("Internal panic during authorization response generation")
-			}
-		}()
-		// Now we need to get a response. This is the place where the AuthorizeEndpointHandlers kick in and start processing the request.
-		// NewAuthorizeResponse is capable of running multiple response type handlers which in turn enables this library
-		// to support open id connect.
-		h.Log.Printf("🔍 Calling NewAuthorizeResponse with context and session...")
-		h.Log.Printf("🔍 Session pointer address: %p", mySessionData)
-		h.Log.Printf("🔍 Session GetSubject(): %s", mySessionData.GetSubject())
-		response, authErr = h.OAuth2Provider.NewAuthorizeResponse(ctx, ar, mySessionData)
-		h.Log.Printf("🔍 NewAuthorizeResponse completed - response: %+v, error: %v", response, authErr)
-		if response != nil {
-			h.Log.Printf("🔍 Response parameters: %+v", response.GetParameters())
-			h.Log.Printf("🔍 Response code (if any): %s", response.GetParameters().Get("code"))
-		}
-	}()
-
-	// Catch any errors, e.g.:
-	// * unknown client
-	// * invalid redirect
-	// * ...
-	if authErr != nil {
-		h.Log.Errorf("❌ Error occurred in NewAuthorizeResponse: %v", authErr)
-		h.Log.Printf("🔍 Error type: %T", authErr)
-		h.Log.Printf("🔍 Error details: %+v", authErr)
-
-		// Try to get more details about the error
-		if fositeErr, ok := authErr.(*fosite.RFC6749Error); ok {
-			h.Log.Printf("🔍 Fosite error code: %s", fositeErr.ErrorField)
-			h.Log.Printf("🔍 Fosite error description: %s", fositeErr.DescriptionField)
-			h.Log.Printf("🔍 Fosite error hint: %s", fositeErr.HintField)
-		}
-
-		// Record authorization error metrics
-		if h.Metrics != nil {
-			clientID := ar.GetClient().GetID()
-			responseType := ""
-			if len(ar.GetResponseTypes()) > 0 {
-				responseType = ar.GetResponseTypes()[0]
-			}
-			h.Metrics.RecordAuthRequest(clientID, responseType, "error")
-		}
-
-		h.OAuth2Provider.WriteAuthorizeError(ctx, w, ar, authErr)
-		return
-	}
-	h.Log.Printf("🔍 Sending back response to requestor...")
-	h.Log.Printf("🔍 Response details before WriteAuthorizeResponse:")
-	h.Log.Printf("🔍 Response headers: %+v", response.GetHeader())
-	h.Log.Printf("🔍 Response parameters: %+v", response.GetParameters())
-	h.Log.Printf("🔍 Redirect URI from request: %s", ar.GetRedirectURI().String())
-
-	// Add response headers logging after WriteAuthorizeResponse
-	h.Log.Printf("🔍 About to call WriteAuthorizeResponse...")
-
-	// Last but not least, send the response!
-	h.OAuth2Provider.WriteAuthorizeResponse(ctx, w, ar, response)
-
-	// Record successful authorization metrics
-	if h.Metrics != nil {
-		clientID := ar.GetClient().GetID()
-		responseType := ""
-		if len(ar.GetResponseTypes()) > 0 {
-			responseType = ar.GetResponseTypes()[0]
-		}
-		h.Metrics.RecordAuthRequest(clientID, responseType, "success")
-	}
-
-	h.Log.Printf("🔍 WriteAuthorizeResponse completed")
-	h.Log.Printf("🔍 HTTP response headers after WriteAuthorizeResponse: %+v", w.Header())
+	h.serveLocalAuthorize(w, r)
 }
 
 // AuthTemplateData represents the data structure for the unified authorization template
@@ -565,60 +179,14 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// Parse form to handle both query and POST parameters
 	if err := r.ParseForm(); err != nil {
 		h.Log.Errorf("❌ [PROXY-AUTH] Failed to parse form: %v", err)
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
 
-	// Handle PAR (Pushed Authorization Request) - if request_uri is provided, load stored parameters
-	requestURI := r.Form.Get("request_uri")
-	if requestURI != "" {
-		h.Log.Printf("🔍 [PROXY-AUTH] [PAR] Handling request_uri: %s", requestURI)
-
-		// Retrieve the stored PAR request
-		parRequest, err := h.Storage.GetPARRequest(r.Context(), requestURI)
-		if err != nil {
-			h.Log.Errorf("❌ [PROXY-AUTH] [PAR] Failed to retrieve PAR request: %v", err)
-			http.Error(w, "Invalid or expired request_uri", http.StatusBadRequest)
-			return
-		}
-
-		// Validate client_id matches
-		formClientID := r.Form.Get("client_id")
-		if formClientID != "" && formClientID != parRequest.ClientID {
-			h.Log.Errorf("❌ [PROXY-AUTH] [PAR] Client ID mismatch: expected %s, got %s", parRequest.ClientID, formClientID)
-			http.Error(w, "client_id does not match the pushed authorization request", http.StatusBadRequest)
-			return
-		}
-
-		h.Log.Printf("✅ [PROXY-AUTH] [PAR] Retrieved stored parameters for client %s", parRequest.ClientID)
-
-		// Merge stored parameters with current request parameters
-		for key, value := range parRequest.Parameters {
-			if _, exists := r.Form[key]; !exists {
-				r.Form[key] = []string{value}
-				h.Log.Printf("🔄 [PROXY-AUTH] [PAR] Added stored parameter: %s = %s", key, value)
-			}
-		}
-
-		// Set client_id from stored request if not provided
-		if formClientID == "" {
-			r.Form.Set("client_id", parRequest.ClientID)
-			h.Log.Printf("🔄 [PROXY-AUTH] [PAR] Set client_id from stored request: %s", parRequest.ClientID)
-		}
-
-		// Clean up the used PAR request (but not for HEAD requests - they should not have side effects)
-		if r.Method != http.MethodHead {
-			if err := h.Storage.DeletePARRequest(r.Context(), requestURI); err != nil {
-				h.Log.Warnf("⚠️ [PROXY-AUTH] [PAR] Failed to delete used PAR request: %v", err)
-			} else {
-				h.Log.Printf("✅ [PROXY-AUTH] [PAR] Deleted used PAR request: %s", requestURI)
-			}
-		} else {
-			h.Log.Printf("🔍 [PROXY-AUTH] [PAR] Skipping PAR deletion for HEAD request")
-		}
+	if !h.mergeProxyPAR(w, r) {
+		return
 	}
 
 	q := r.Form // Use Form instead of URL.Query() to support both GET and POST with PAR
@@ -626,39 +194,113 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 	redirectURI := q.Get("redirect_uri")
 	h.Log.Printf("🔍 [PROXY-AUTH] ClientID: %s, RedirectURI: %s", clientID, redirectURI)
 
-	// Validate client exists in our storage and keep reference for scope checks
+	client, customClient, ok := h.proxyAuthorizeClient(w, r, clientID)
+	if !ok {
+		return
+	}
+
+	dpopJKT, ok := h.proxyAuthorizeDPoP(w, r)
+	if !ok {
+		return
+	}
+
+	proxyState, proxyNonce, originalCodeChallenge := h.storeProxyAuthorizeSession(q, clientID, redirectURI, dpopJKT)
+
+	authzEndpoint, ok := h.proxyAuthzEndpoint(w)
+	if !ok {
+		return
+	}
+
+	vals := h.buildProxyAuthorizeQuery(q, client, customClient, clientID, proxyState, proxyNonce, originalCodeChallenge)
+	upstreamURL := authzEndpoint + "?" + vals.Encode()
+	h.Log.Printf("🔄 [PROXY-AUTH] Redirecting to upstream: %s", upstreamURL)
+	http.Redirect(w, r, upstreamURL, http.StatusSeeOther)
+}
+
+// mergeProxyPAR loads a pushed authorization request into r.Form.
+// It returns false when an error response was already written.
+func (h *AuthorizeHandler) mergeProxyPAR(w http.ResponseWriter, r *http.Request) bool {
+	requestURI := r.Form.Get("request_uri")
+	if requestURI == "" {
+		return true
+	}
+	h.Log.Printf("🔍 [PROXY-AUTH] [PAR] Handling request_uri: %s", requestURI)
+
+	parRequest, err := h.Storage.GetPARRequest(r.Context(), requestURI)
+	if err != nil {
+		h.Log.Errorf("❌ [PROXY-AUTH] [PAR] Failed to retrieve PAR request: %v", err)
+		http.Error(w, "Invalid or expired request_uri", http.StatusBadRequest)
+		return false
+	}
+
+	formClientID := r.Form.Get("client_id")
+	if formClientID != "" && formClientID != parRequest.ClientID {
+		h.Log.Errorf("❌ [PROXY-AUTH] [PAR] Client ID mismatch: expected %s, got %s", parRequest.ClientID, formClientID)
+		http.Error(w, "client_id does not match the pushed authorization request", http.StatusBadRequest)
+		return false
+	}
+
+	h.Log.Printf("✅ [PROXY-AUTH] [PAR] Retrieved stored parameters for client %s", parRequest.ClientID)
+
+	for key, value := range parRequest.Parameters {
+		if _, exists := r.Form[key]; !exists {
+			r.Form[key] = []string{value}
+			h.Log.Printf("🔄 [PROXY-AUTH] [PAR] Added stored parameter: %s = %s", key, value)
+		}
+	}
+
+	if formClientID == "" {
+		r.Form.Set("client_id", parRequest.ClientID)
+		h.Log.Printf("🔄 [PROXY-AUTH] [PAR] Set client_id from stored request: %s", parRequest.ClientID)
+	}
+
+	if r.Method == http.MethodHead {
+		h.Log.Printf("🔍 [PROXY-AUTH] [PAR] Skipping PAR deletion for HEAD request")
+		return true
+	}
+	if err := h.Storage.DeletePARRequest(r.Context(), requestURI); err != nil {
+		h.Log.Warnf("⚠️ [PROXY-AUTH] [PAR] Failed to delete used PAR request: %v", err)
+		return true
+	}
+	h.Log.Printf("✅ [PROXY-AUTH] [PAR] Deleted used PAR request: %s", requestURI)
+	return true
+}
+
+func (h *AuthorizeHandler) proxyAuthorizeClient(w http.ResponseWriter, r *http.Request, clientID string) (fosite.Client, *types.CustomClient, bool) {
 	h.Log.Printf("🔍 [PROXY-AUTH] Validating client exists: %s", clientID)
 	client, err := h.Storage.GetClient(r.Context(), clientID)
 	if err != nil {
 		h.Log.Errorf("❌ [PROXY-AUTH] Client validation failed: %v", err)
 		http.Error(w, "unknown or unregistered client_id", http.StatusBadRequest)
-		return
+		return nil, nil, false
 	}
 	h.Log.Printf("✅ [PROXY-AUTH] Client validation passed")
 
-	var customClient *types.CustomClient
-	if cc, ok := client.(*types.CustomClient); ok {
-		customClient = cc
-	}
+	customClient, _ := client.(*types.CustomClient)
+	return client, customClient, true
+}
 
+func (h *AuthorizeHandler) proxyAuthorizeDPoP(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if h.Configuration.DPoP == nil || !h.Configuration.DPoP.Enabled {
+		return "", true
+	}
+	dpopJKT, err := ExtractAuthorizeDPoPJKT(r)
+	if err != nil {
+		h.Log.Errorf("❌ [PROXY-AUTH] Invalid DPoP binding: %v", err)
+		http.Error(w, "Invalid DPoP proof", http.StatusBadRequest)
+		return "", false
+	}
+	return dpopJKT, true
+}
+
+func (h *AuthorizeHandler) storeProxyAuthorizeSession(q url.Values, clientID, redirectURI, dpopJKT string) (proxyState, proxyNonce, originalCodeChallenge string) {
 	originalState := q.Get("state")
 	originalNonce := q.Get("nonce")
 	originalIssuerState := q.Get("issuer_state")
-	originalCodeChallenge := q.Get("code_challenge")
+	originalCodeChallenge = q.Get("code_challenge")
 
-	var dpopJKT string
-	if h.Configuration.DPoP != nil && h.Configuration.DPoP.Enabled {
-		var err error
-		dpopJKT, err = extractAuthorizeDPoPJKT(r)
-		if err != nil {
-			h.Log.Errorf("❌ [PROXY-AUTH] Invalid DPoP binding: %v", err)
-			http.Error(w, "Invalid DPoP proof", http.StatusBadRequest)
-			return
-		}
-	}
-
-	proxyState := utils.GenerateState()
-	proxyNonce := utils.GenerateNonce()
+	proxyState = utils.GenerateState()
+	proxyNonce = utils.GenerateNonce()
 	proxyCodeChallenge := originalCodeChallenge
 
 	sessionID := proxyState
@@ -677,16 +319,21 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 		DPoPJKT:               dpopJKT,
 	}
 	h.Log.Printf("✅ [PROXY-AUTH] Session data stored")
+	return proxyState, proxyNonce, originalCodeChallenge
+}
 
-	// Build upstream authorization URL
+func (h *AuthorizeHandler) proxyAuthzEndpoint(w http.ResponseWriter) (string, bool) {
 	authzEndpoint, _ := h.Configuration.UpstreamProvider.Metadata["authorization_endpoint"].(string)
 	if authzEndpoint == "" {
 		h.Log.Errorf("❌ [PROXY-AUTH] Authorization endpoint not available in metadata")
 		http.Error(w, "upstream authorization_endpoint not available", http.StatusBadGateway)
-		return
+		return "", false
 	}
 	h.Log.Printf("🔗 [PROXY-AUTH] Upstream auth endpoint: %s", authzEndpoint)
+	return authzEndpoint, true
+}
 
+func (h *AuthorizeHandler) buildProxyAuthorizeQuery(q url.Values, client fosite.Client, customClient *types.CustomClient, clientID, proxyState, proxyNonce, originalCodeChallenge string) url.Values {
 	vals := make(url.Values)
 	vals.Set("client_id", h.Configuration.UpstreamProvider.ClientID)
 	upstreamRedirectURI := h.Configuration.UpstreamProvider.CallbackURL
@@ -697,11 +344,32 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 	vals.Set("redirect_uri", upstreamRedirectURI)
 	vals.Set("response_type", q.Get("response_type"))
 
-	// Handle claims parameter - use client's registered claims if none provided
+	h.applyProxyClaims(vals, q, customClient)
+	h.applyProxyScopes(vals, q, client, clientID)
+
+	authorizationDetailsJSON, hasAuthorizationDetails := getAuthorizationDetailsJSON(q)
+	if hasAuthorizationDetails {
+		vals.Set("authorization_details", authorizationDetailsJSON)
+	}
+
+	existingPrompt, suppressForcedPrompts := h.resolveProxyPrompt(q, vals, authorizationDetailsJSON, customClient)
+	h.applyProxyPrompt(vals, customClient, existingPrompt, suppressForcedPrompts)
+
+	vals.Set("state", proxyState)
+	vals.Set("nonce", proxyNonce)
+	if originalCodeChallenge != "" {
+		vals.Set("code_challenge", originalCodeChallenge)
+		if m := q.Get("code_challenge_method"); m != "" {
+			vals.Set("code_challenge_method", m)
+		}
+	}
+	return vals
+}
+
+func (h *AuthorizeHandler) applyProxyClaims(vals url.Values, q url.Values, customClient *types.CustomClient) {
 	claimsParam := q.Get("claims")
 	var upstreamClaims string
 	if claimsParam == "" {
-		// No claims provided, use client's registered claims
 		if customClient != nil {
 			clientClaims := customClient.GetClaims()
 			if len(clientClaims) > 0 {
@@ -710,20 +378,19 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 			}
 		}
 	} else {
-		// Parse the claims parameter - could be space-separated or JSON
 		upstreamClaims = h.buildClaimsJSON(strings.Fields(claimsParam))
 		h.Log.Printf("🔍 [PROXY-AUTH] Forwarding claims to upstream: %s", upstreamClaims)
 	}
 	if upstreamClaims != "" {
 		vals.Set("claims", upstreamClaims)
 	}
+}
 
-	// Handle scope parameter - clamp to client's registered scopes
+func (h *AuthorizeHandler) applyProxyScopes(vals url.Values, q url.Values, client fosite.Client, clientID string) {
 	requestedScopesRaw := q.Get("scope")
 	allowedScopes := client.GetScopes()
 
 	if requestedScopesRaw == "" {
-		// No scope provided, use client's registered scopes
 		if len(allowedScopes) > 0 {
 			requestedScopesRaw = strings.Join(allowedScopes, " ")
 			h.Log.Printf("🔍 [PROXY-AUTH] No scope provided, using client's registered scopes: %s", requestedScopesRaw)
@@ -734,178 +401,174 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 	}
 
 	requestedScopes := strings.Fields(requestedScopesRaw)
-
-	if len(allowedScopes) > 0 {
-		allowedSet := make(map[string]struct{}, len(allowedScopes))
-		for _, s := range allowedScopes {
-			allowedSet[s] = struct{}{}
-		}
-
-		filtered := make([]string, 0, len(requestedScopes))
-		removed := make([]string, 0)
-		for _, s := range requestedScopes {
-			if _, ok := allowedSet[s]; ok {
-				filtered = append(filtered, s)
-			} else {
-				removed = append(removed, s)
-			}
-		}
-
-		if len(removed) > 0 {
-			h.Log.Infof("ℹ️ [PROXY-AUTH] Removing scopes not registered for client %s: %v", clientID, removed)
-		}
-
-		if len(filtered) == 0 {
-			// If everything was removed, fall back to all allowed scopes to keep request valid
-			filtered = allowedScopes
-			h.Log.Infof("ℹ️ [PROXY-AUTH] All requested scopes filtered out; defaulting to client's registered scopes: %v", filtered)
-		}
-
-		scopeParam := strings.Join(filtered, " ")
-		vals.Set("scope", scopeParam)
-	} else {
-		// No allowed scopes registered; pass through requested scopes as-is
+	if len(allowedScopes) == 0 {
 		vals.Set("scope", strings.Join(requestedScopes, " "))
+		return
 	}
 
-	// Forward authorization_details to upstream (if present) and use it for custom flow detection.
-	authorizationDetailsJSON, hasAuthorizationDetails := getAuthorizationDetailsJSON(q)
-	if hasAuthorizationDetails {
-		vals.Set("authorization_details", authorizationDetailsJSON)
+	allowedSet := make(map[string]struct{}, len(allowedScopes))
+	for _, s := range allowedScopes {
+		allowedSet[s] = struct{}{}
 	}
 
+	filtered := make([]string, 0, len(requestedScopes))
+	removed := make([]string, 0)
+	for _, s := range requestedScopes {
+		if _, ok := allowedSet[s]; ok {
+			filtered = append(filtered, s)
+			continue
+		}
+		removed = append(removed, s)
+	}
+
+	if len(removed) > 0 {
+		h.Log.Infof("ℹ️ [PROXY-AUTH] Removing scopes not registered for client %s: %v", clientID, removed)
+	}
+	if len(filtered) == 0 {
+		filtered = allowedScopes
+		h.Log.Infof("ℹ️ [PROXY-AUTH] All requested scopes filtered out; defaulting to client's registered scopes: %v", filtered)
+	}
+	vals.Set("scope", strings.Join(filtered, " "))
+}
+
+func (h *AuthorizeHandler) resolveProxyPrompt(q url.Values, vals url.Values, authorizationDetailsJSON string, customClient *types.CustomClient) (string, bool) {
 	existingPrompt := q.Get("prompt")
+	if h.Configuration == nil {
+		return existingPrompt, false
+	}
+
+	effectiveScopes := strings.Fields(vals.Get("scope"))
+	if len(h.Configuration.UpstreamPromptPolicies) > 0 {
+		return h.applyNamedUpstreamPromptPolicies(existingPrompt, effectiveScopes, authorizationDetailsJSON, customClient)
+	}
+	if !h.Configuration.UpstreamPromptPolicy.Enabled {
+		return existingPrompt, false
+	}
+	return h.applyLegacyUpstreamPromptPolicy(existingPrompt, effectiveScopes, authorizationDetailsJSON, customClient), false
+}
+
+func (h *AuthorizeHandler) applyNamedUpstreamPromptPolicies(existingPrompt string, effectiveScopes []string, authorizationDetailsJSON string, customClient *types.CustomClient) (string, bool) {
 	suppressForcedPrompts := false
-	if h.Configuration != nil {
-		effectiveScopes := strings.Fields(vals.Get("scope"))
+	for _, rule := range h.Configuration.UpstreamPromptPolicies {
+		if !rule.Enabled {
+			continue
+		}
+		if !policyRuleMatches(effectiveScopes, authorizationDetailsJSON, rule) {
+			continue
+		}
+		existingPrompt, suppressForcedPrompts = applyMatchedPromptRule(existingPrompt, customClient, rule)
+		h.Log.Printf("🔍 [PROXY-AUTH] Upstream prompt policy matched (name=%s, mode=%s, action=%s), resolved prompt seed: %q", rule.Name, rule.Mode, rule.Action, existingPrompt)
+		break
+	}
+	return existingPrompt, suppressForcedPrompts
+}
 
-		// Prefer named policies when configured (first match wins).
-		if len(h.Configuration.UpstreamPromptPolicies) > 0 {
-			for _, rule := range h.Configuration.UpstreamPromptPolicies {
-				if !rule.Enabled {
-					continue
-				}
+func applyMatchedPromptRule(existingPrompt string, customClient *types.CustomClient, rule config.UpstreamPromptPolicyRule) (string, bool) {
+	mode := strings.ToLower(strings.TrimSpace(rule.Mode))
+	action := strings.ToLower(strings.TrimSpace(rule.Action))
+	if action == "remove" {
+		return applyRemovePromptAction(existingPrompt, mode)
+	}
+	return applySetPromptAction(existingPrompt, customClient, mode, strings.TrimSpace(rule.Prompt)), false
+}
 
-				if !policyRuleMatches(effectiveScopes, authorizationDetailsJSON, rule) {
-					continue
-				}
+func applyRemovePromptAction(existingPrompt, mode string) (string, bool) {
+	if mode == "override" {
+		return "", true
+	}
+	if existingPrompt == "" {
+		return "", true
+	}
+	return existingPrompt, false
+}
 
-				mode := strings.ToLower(strings.TrimSpace(rule.Mode))
-				action := strings.ToLower(strings.TrimSpace(rule.Action))
+func applySetPromptAction(existingPrompt string, customClient *types.CustomClient, mode, policyPrompt string) string {
+	if policyPrompt == "" {
+		return existingPrompt
+	}
+	switch mode {
+	case "override":
+		return policyPrompt
+	case "append":
+		if existingPrompt == "" {
+			return policyPrompt
+		}
+		return policyPrompt + " " + existingPrompt
+	default: // set_if_missing
+		if existingPrompt == "" && !clientForcesPrompts(customClient) {
+			return policyPrompt
+		}
+		return existingPrompt
+	}
+}
 
-				switch action {
-				case "remove":
-					switch mode {
-					case "override":
-						existingPrompt = ""
-						suppressForcedPrompts = true
-					default: // set_if_missing
-						if existingPrompt == "" {
-							existingPrompt = ""
-							suppressForcedPrompts = true
-						}
-					}
-				default: // "set"
-					policyPrompt := strings.TrimSpace(rule.Prompt)
-					if policyPrompt != "" {
-						switch mode {
-						case "override":
-							existingPrompt = policyPrompt
-						case "append":
-							if existingPrompt == "" {
-								existingPrompt = policyPrompt
-							} else {
-								existingPrompt = policyPrompt + " " + existingPrompt
-							}
-						default: // set_if_missing
-							if existingPrompt == "" && !(customClient != nil && (customClient.ForceAuthentication || customClient.ForceConsent)) {
-								existingPrompt = policyPrompt
-							}
-						}
-					}
-				}
+func (h *AuthorizeHandler) applyLegacyUpstreamPromptPolicy(existingPrompt string, effectiveScopes []string, authorizationDetailsJSON string, customClient *types.CustomClient) string {
+	policy := h.Configuration.UpstreamPromptPolicy
+	isCustom := isCustomFlow(effectiveScopes, authorizationDetailsJSON, policy)
+	policyPrompt := policy.DefaultPrompt
+	if isCustom {
+		policyPrompt = policy.CustomPrompt
+	}
 
-				h.Log.Printf("🔍 [PROXY-AUTH] Upstream prompt policy matched (name=%s, mode=%s, action=%s), resolved prompt seed: %q", rule.Name, rule.Mode, rule.Action, existingPrompt)
-				break
-			}
-		} else if h.Configuration.UpstreamPromptPolicy.Enabled {
-			// Backwards compatible single-policy behavior.
-			policy := h.Configuration.UpstreamPromptPolicy
-
-			isCustom := isCustomFlow(effectiveScopes, authorizationDetailsJSON, policy)
-			policyPrompt := policy.DefaultPrompt
-			if isCustom {
-				policyPrompt = policy.CustomPrompt
-			}
-
-			switch strings.ToLower(strings.TrimSpace(policy.Mode)) {
-			case "override":
-				existingPrompt = policyPrompt
-			case "append":
-				if existingPrompt == "" {
-					existingPrompt = policyPrompt
-				} else {
-					existingPrompt = policyPrompt + " " + existingPrompt
-				}
-			default: // "set_if_missing"
-				if existingPrompt == "" && !(customClient != nil && (customClient.ForceAuthentication || customClient.ForceConsent)) {
-					existingPrompt = policyPrompt
-				}
-			}
-
-			h.Log.Printf("🔍 [PROXY-AUTH] Upstream prompt policy enabled (mode=%s, isCustom=%t), resolved prompt seed: %q", policy.Mode, isCustom, existingPrompt)
+	switch strings.ToLower(strings.TrimSpace(policy.Mode)) {
+	case "override":
+		existingPrompt = policyPrompt
+	case "append":
+		if existingPrompt == "" {
+			existingPrompt = policyPrompt
+		} else {
+			existingPrompt = policyPrompt + " " + existingPrompt
+		}
+	default: // "set_if_missing"
+		if existingPrompt == "" && !clientForcesPrompts(customClient) {
+			existingPrompt = policyPrompt
 		}
 	}
 
-	if ((customClient != nil && (customClient.ForceAuthentication || customClient.ForceConsent)) && !suppressForcedPrompts) || existingPrompt != "" {
-		seen := make(map[string]struct{})
-		promptValues := make([]string, 0, 3)
+	h.Log.Printf("🔍 [PROXY-AUTH] Upstream prompt policy enabled (mode=%s, isCustom=%t), resolved prompt seed: %q", policy.Mode, isCustom, existingPrompt)
+	return existingPrompt
+}
 
-		appendPrompt := func(value string) {
-			value = strings.TrimSpace(value)
-			if value == "" {
-				return
-			}
-			if _, ok := seen[value]; ok {
-				return
-			}
-			seen[value] = struct{}{}
-			promptValues = append(promptValues, value)
-		}
+func clientForcesPrompts(customClient *types.CustomClient) bool {
+	return customClient != nil && (customClient.ForceAuthentication || customClient.ForceConsent)
+}
 
-		if customClient != nil && !suppressForcedPrompts {
-			if customClient.ForceAuthentication {
-				appendPrompt("login")
-			}
-			if customClient.ForceConsent {
-				appendPrompt("consent")
-			}
-		}
-
-		for _, token := range strings.Fields(existingPrompt) {
-			appendPrompt(token)
-		}
-
-		if len(promptValues) > 0 {
-			promptValue := strings.Join(promptValues, " ")
-			vals.Set("prompt", promptValue)
-			h.Log.Printf("🔍 [PROXY-AUTH] Applied prompt parameter: %s", promptValue)
-		}
+func (h *AuthorizeHandler) applyProxyPrompt(vals url.Values, customClient *types.CustomClient, existingPrompt string, suppressForcedPrompts bool) {
+	if !((clientForcesPrompts(customClient) && !suppressForcedPrompts) || existingPrompt != "") {
+		return
 	}
 
-	vals.Set("state", proxyState)
-	vals.Set("nonce", proxyNonce)
-	if originalCodeChallenge != "" {
-		vals.Set("code_challenge", proxyCodeChallenge)
-		if m := q.Get("code_challenge_method"); m != "" {
-			vals.Set("code_challenge_method", m)
+	seen := make(map[string]struct{})
+	promptValues := make([]string, 0, 3)
+	appendPrompt := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
 		}
+		if _, ok := seen[value]; ok {
+			return
+		}
+		seen[value] = struct{}{}
+		promptValues = append(promptValues, value)
 	}
 
-	upstreamURL := authzEndpoint + "?" + vals.Encode()
-	h.Log.Printf("🔄 [PROXY-AUTH] Redirecting to upstream: %s", upstreamURL)
-
-	http.Redirect(w, r, upstreamURL, http.StatusSeeOther)
+	if customClient != nil && !suppressForcedPrompts {
+		if customClient.ForceAuthentication {
+			appendPrompt("login")
+		}
+		if customClient.ForceConsent {
+			appendPrompt("consent")
+		}
+	}
+	for _, token := range strings.Fields(existingPrompt) {
+		appendPrompt(token)
+	}
+	if len(promptValues) == 0 {
+		return
+	}
+	promptValue := strings.Join(promptValues, " ")
+	vals.Set("prompt", promptValue)
+	h.Log.Printf("🔍 [PROXY-AUTH] Applied prompt parameter: %s", promptValue)
 }
 
 // buildClaimsJSON builds a proper OIDC claims parameter JSON from a list of claim names
@@ -1044,7 +707,7 @@ func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r
 
 	// RFC 9449 §10.1: DPoP on PAR binds the authorization to the proof key
 	if h.Configuration.DPoP != nil && h.Configuration.DPoP.Enabled {
-		if jkt, err := extractAuthorizeDPoPJKT(r); err != nil {
+		if jkt, err := ExtractAuthorizeDPoPJKT(r); err != nil {
 			h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Invalid DPoP binding: %v", err)
 			http.Error(w, "Invalid DPoP proof", http.StatusBadRequest)
 			return

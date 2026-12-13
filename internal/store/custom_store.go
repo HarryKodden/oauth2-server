@@ -391,112 +391,104 @@ func (s *CustomStorage) GetRefreshTokenCount() (int, error) {
 
 // GetClient returns a client but makes it appear public to skip Fosite's authentication
 func (s *CustomStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
-	// s.logger.Debugf("🔍 CustomStorage.GetClient: looking for client %s (total clients in map: %d)", id, len(s.Clients))
-
-	// Check if this is a proxy token creation request
 	isProxyToken := ctx.Value("proxy_token") != nil
-	// s.logger.Debugf("🔍 CustomStorage.GetClient: context values - proxy_token: %v", ctx.Value("proxy_token"))
-	// if isProxyToken {
-	// 	s.logger.Debugf("🔄 CustomStorage.GetClient: proxy token request detected for client %s", id)
-	// }
-
-	client, exists := s.Clients[id]
-	if !exists {
-		s.logger.Warnf("⚠️ CustomStorage.GetClient: client %s not found in map, checking underlying storage", id)
-
-		// Check underlying storage for dynamically registered clients
-		if storage, ok := s.Storage.(interface {
-			GetClient(ctx context.Context, id string) (fosite.Client, error)
-		}); ok {
-			underlyingClient, err := storage.GetClient(ctx, id)
-			if err == nil {
-				// s.logger.Debugf("✅ CustomStorage.GetClient: found client %s in underlying storage", id)
-				client = underlyingClient
-				exists = true
-			} else {
-				s.logger.Errorf("❌ CustomStorage.GetClient: client %s not found in underlying storage either: %v", id, err)
-			}
-		} else {
-			// Check if it's a MemoryStoreWrapper and access the embedded MemoryStore directly
-			if memoryWrapper, ok := s.Storage.(*storages.MemoryStoreWrapper); ok {
-				if memClient, exists := memoryWrapper.MemoryStore.Clients[id]; exists {
-					//s.logger.Debugf("✅ CustomStorage.GetClient: found client %s in MemoryStore", id)
-					client = memClient
-					exists = true
-				} else {
-					s.logger.Errorf("❌ CustomStorage.GetClient: client %s not found in MemoryStore either", id)
-				}
-			} else {
-				s.logger.Warnf("⚠️ CustomStorage.GetClient: underlying storage does not support GetClient and is not MemoryStoreWrapper")
-			}
-		}
+	client, err := s.lookupClient(ctx, id)
+	if err != nil {
+		return nil, err
 	}
-
-	if !exists {
-		s.logger.Errorf("❌ CustomStorage.GetClient: client %s not found anywhere", id)
-		return nil, fosite.ErrInvalidClient
-	}
-
 	s.logger.Debugf("✅ CustomStorage.GetClient: found client %s (type: %T, Public: %v)", id, client, client.IsPublic())
-
-	// For public clients (token_endpoint_auth_method = "none"), modify the client to be public
 	if defaultClient, ok := client.(*fosite.DefaultClient); ok {
-		// Check if this client should be public based on token_endpoint_auth_method
-		// Public clients have token_endpoint_auth_method = "none"
-		authMethod := "client_secret_basic" // default
-		if defaultClient.Public {
-			authMethod = "none"
-		}
-
-		// If client is configured as public or has no secret, make it public (unless this is a proxy token request)
-		if !isProxyToken && (defaultClient.Public || (defaultClient.GetHashedSecret() == nil || len(defaultClient.GetHashedSecret()) == 0)) {
-			s.logger.Debugf("🔄 CustomStorage.GetClient: making client %s public (auth_method: %s)", id, authMethod)
-
-			// Create a copy of the client and set Public = true
-			publicClient := &fosite.DefaultClient{
-				ID:            defaultClient.ID,
-				Secret:        defaultClient.Secret,
-				RedirectURIs:  defaultClient.RedirectURIs,
-				GrantTypes:    defaultClient.GrantTypes,
-				ResponseTypes: defaultClient.ResponseTypes,
-				Scopes:        defaultClient.Scopes,
-				Audience:      defaultClient.Audience,
-				Public:        true, // Make it public
-			}
-			return publicClient, nil
-		} else if isProxyToken && defaultClient.Public {
-			s.logger.Debugf("🔄 CustomStorage.GetClient: keeping client %s confidential for proxy token (was public)", id)
-			// For proxy token requests, keep the client as confidential even if it was public
-			// Also add client_credentials grant type if not present, since proxy tokens are created using client_credentials flow
-			grantTypes := make([]string, len(defaultClient.GrantTypes))
-			copy(grantTypes, defaultClient.GrantTypes)
-			hasClientCredentials := false
-			for _, gt := range grantTypes {
-				if gt == "client_credentials" {
-					hasClientCredentials = true
-					break
-				}
-			}
-			if !hasClientCredentials {
-				grantTypes = append(grantTypes, "client_credentials")
-				s.logger.Debugf("🔄 CustomStorage.GetClient: added client_credentials grant type for proxy token creation")
-			}
-			confidentialClient := &fosite.DefaultClient{
-				ID:            defaultClient.ID,
-				Secret:        defaultClient.Secret,
-				RedirectURIs:  defaultClient.RedirectURIs,
-				GrantTypes:    grantTypes,
-				ResponseTypes: defaultClient.ResponseTypes,
-				Scopes:        defaultClient.Scopes,
-				Audience:      defaultClient.Audience,
-				Public:        false, // Keep it confidential for proxy token
-			}
-			return confidentialClient, nil
-		}
+		return s.adjustDefaultClientForGet(id, defaultClient, isProxyToken)
 	}
-
 	s.logger.Debugf("✅ CustomStorage.GetClient: returning client %s as-is", id)
 	return client, nil
+}
+
+func (s *CustomStorage) lookupClient(ctx context.Context, id string) (fosite.Client, error) {
+	if client, exists := s.Clients[id]; exists {
+		return client, nil
+	}
+	s.logger.Warnf("⚠️ CustomStorage.GetClient: client %s not found in map, checking underlying storage", id)
+	if client, ok := s.lookupClientFromUnderlying(ctx, id); ok {
+		return client, nil
+	}
+	s.logger.Errorf("❌ CustomStorage.GetClient: client %s not found anywhere", id)
+	return nil, fosite.ErrInvalidClient
+}
+
+func (s *CustomStorage) lookupClientFromUnderlying(ctx context.Context, id string) (fosite.Client, bool) {
+	if storage, ok := s.Storage.(interface {
+		GetClient(ctx context.Context, id string) (fosite.Client, error)
+	}); ok {
+		underlyingClient, err := storage.GetClient(ctx, id)
+		if err == nil {
+			return underlyingClient, true
+		}
+		s.logger.Errorf("❌ CustomStorage.GetClient: client %s not found in underlying storage either: %v", id, err)
+		return nil, false
+	}
+	return s.lookupClientFromMemoryWrapper(id)
+}
+
+func (s *CustomStorage) lookupClientFromMemoryWrapper(id string) (fosite.Client, bool) {
+	memoryWrapper, ok := s.Storage.(*storages.MemoryStoreWrapper)
+	if !ok {
+		s.logger.Warnf("⚠️ CustomStorage.GetClient: underlying storage does not support GetClient and is not MemoryStoreWrapper")
+		return nil, false
+	}
+	memClient, exists := memoryWrapper.MemoryStore.Clients[id]
+	if !exists {
+		s.logger.Errorf("❌ CustomStorage.GetClient: client %s not found in MemoryStore either", id)
+		return nil, false
+	}
+	return memClient, true
+}
+
+func (s *CustomStorage) adjustDefaultClientForGet(id string, defaultClient *fosite.DefaultClient, isProxyToken bool) (fosite.Client, error) {
+	authMethod := "client_secret_basic"
+	if defaultClient.Public {
+		authMethod = "none"
+	}
+	if !isProxyToken && defaultClientLooksPublic(defaultClient) {
+		s.logger.Debugf("🔄 CustomStorage.GetClient: making client %s public (auth_method: %s)", id, authMethod)
+		return cloneDefaultClient(defaultClient, defaultClient.GrantTypes, true), nil
+	}
+	if isProxyToken && defaultClient.Public {
+		s.logger.Debugf("🔄 CustomStorage.GetClient: keeping client %s confidential for proxy token (was public)", id)
+		return cloneDefaultClient(defaultClient, grantTypesWithClientCredentials(defaultClient.GrantTypes, s), false), nil
+	}
+	s.logger.Debugf("✅ CustomStorage.GetClient: returning client %s as-is", id)
+	return defaultClient, nil
+}
+
+func defaultClientLooksPublic(defaultClient *fosite.DefaultClient) bool {
+	hashed := defaultClient.GetHashedSecret()
+	return defaultClient.Public || hashed == nil || len(hashed) == 0
+}
+
+func grantTypesWithClientCredentials(grantTypes []string, s *CustomStorage) []string {
+	out := make([]string, len(grantTypes))
+	copy(out, grantTypes)
+	for _, gt := range out {
+		if gt == "client_credentials" {
+			return out
+		}
+	}
+	s.logger.Debugf("🔄 CustomStorage.GetClient: added client_credentials grant type for proxy token creation")
+	return append(out, "client_credentials")
+}
+
+func cloneDefaultClient(src *fosite.DefaultClient, grantTypes []string, public bool) *fosite.DefaultClient {
+	return &fosite.DefaultClient{
+		ID:            src.ID,
+		Secret:        src.Secret,
+		RedirectURIs:  src.RedirectURIs,
+		GrantTypes:    grantTypes,
+		ResponseTypes: src.ResponseTypes,
+		Scopes:        src.Scopes,
+		Audience:      src.Audience,
+		Public:        public,
+	}
 }
 
 // GetUser returns a user from the custom storage

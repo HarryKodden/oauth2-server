@@ -58,24 +58,60 @@ func NewAssertionVerifier(storage store.Storage, secretManager *store.SecretMana
 
 // Authenticate validates client_assertion / client_assertion_type and returns the client.
 func (v *AssertionVerifier) Authenticate(ctx context.Context, assertionType, assertion, formClientID string) (fosite.Client, error) {
+	parsed, clientID, err := v.parseAssertionIdentity(assertionType, assertion, formClientID)
+	if err != nil {
+		return nil, err
+	}
+
+	oidcClient, client, err := v.loadOIDCClient(ctx, clientID)
+	if err != nil {
+		return nil, err
+	}
+
+	authMethod := oidcClient.GetTokenEndpointAuthMethod()
+	if err := validateAssertionAuthMethod(authMethod); err != nil {
+		return nil, err
+	}
+
+	alg := assertionHeaderAlg(parsed)
+	if err := validateAssertionAlg(alg, oidcClient.GetTokenEndpointAuthSigningAlgorithm()); err != nil {
+		return nil, err
+	}
+
+	key, err := v.resolveAssertionKey(ctx, oidcClient, clientID, parsed, authMethod, alg)
+	if err != nil {
+		return nil, err
+	}
+
+	claims, err := v.verifyAssertionClaims(parsed, key, clientID)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.consumeAssertionJTI(ctx, claims); err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
+func (v *AssertionVerifier) parseAssertionIdentity(assertionType, assertion, formClientID string) (*jwt.JSONWebToken, string, error) {
 	if assertionType != clientAssertionJWTBearerType {
-		return nil, fosite.ErrInvalidRequest.WithHintf("Unknown client_assertion_type '%s'.", assertionType)
+		return nil, "", fosite.ErrInvalidRequest.WithHintf("Unknown client_assertion_type '%s'.", assertionType)
 	}
 	if assertion == "" {
-		return nil, fosite.ErrInvalidRequest.WithHintf("The client_assertion request parameter must be set when using client_assertion_type of '%s'.", clientAssertionJWTBearerType)
+		return nil, "", fosite.ErrInvalidRequest.WithHintf("The client_assertion request parameter must be set when using client_assertion_type of '%s'.", clientAssertionJWTBearerType)
 	}
 	if len(v.AcceptedAudiences) == 0 {
-		return nil, fosite.ErrServerError.WithHint("Authorization server audience is not configured for JWT client authentication.")
+		return nil, "", fosite.ErrServerError.WithHint("Authorization server audience is not configured for JWT client authentication.")
 	}
 
 	parsed, err := jwt.ParseSigned(assertion)
 	if err != nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Unable to parse client_assertion JWT.").WithWrap(err).WithDebug(err.Error())
+		return nil, "", fosite.ErrInvalidClient.WithHint("Unable to parse client_assertion JWT.").WithWrap(err).WithDebug(err.Error())
 	}
 
 	var unsafeClaims jwt.Claims
 	if err := parsed.UnsafeClaimsWithoutVerification(&unsafeClaims); err != nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Unable to read client_assertion claims.").WithWrap(err).WithDebug(err.Error())
+		return nil, "", fosite.ErrInvalidClient.WithHint("Unable to read client_assertion claims.").WithWrap(err).WithDebug(err.Error())
 	}
 
 	clientID := formClientID
@@ -83,57 +119,65 @@ func (v *AssertionVerifier) Authenticate(ctx context.Context, assertionType, ass
 		clientID = unsafeClaims.Subject
 	}
 	if clientID == "" {
-		return nil, fosite.ErrInvalidClient.WithHint("The claim 'sub' from the client_assertion JSON Web Token is undefined.")
+		return nil, "", fosite.ErrInvalidClient.WithHint("The claim 'sub' from the client_assertion JSON Web Token is undefined.")
 	}
+	return parsed, clientID, nil
+}
 
+func (v *AssertionVerifier) loadOIDCClient(ctx context.Context, clientID string) (fosite.OpenIDConnectClient, fosite.Client, error) {
 	client, err := v.Storage.GetClient(ctx, clientID)
 	if err != nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Unknown client").WithWrap(err).WithDebug(err.Error())
+		return nil, nil, fosite.ErrInvalidClient.WithHint("Unknown client").WithWrap(err).WithDebug(err.Error())
 	}
-
 	oidcClient, ok := client.(fosite.OpenIDConnectClient)
 	if !ok {
-		return nil, fosite.ErrInvalidRequest.WithHint("The server configuration does not support OpenID Connect specific authentication methods.")
+		return nil, nil, fosite.ErrInvalidRequest.WithHint("The server configuration does not support OpenID Connect specific authentication methods.")
 	}
+	return oidcClient, client, nil
+}
 
-	authMethod := oidcClient.GetTokenEndpointAuthMethod()
+func validateAssertionAuthMethod(authMethod string) error {
 	switch authMethod {
 	case "private_key_jwt", "client_secret_jwt":
-		// ok
+		return nil
 	case "none":
-		return nil, fosite.ErrInvalidClient.WithHint("This requested OAuth 2.0 client does not support client authentication, however 'client_assertion' was provided in the request.")
+		return fosite.ErrInvalidClient.WithHint("This requested OAuth 2.0 client does not support client authentication, however 'client_assertion' was provided in the request.")
 	case "attest_jwt_client_auth", "attest_tls_client_auth":
-		return nil, fosite.ErrInvalidClient.WithHintf("Client authentication method '%s' must use the attestation authentication path.", authMethod)
+		return fosite.ErrInvalidClient.WithHintf("Client authentication method '%s' must use the attestation authentication path.", authMethod)
 	default:
-		return nil, fosite.ErrInvalidClient.WithHintf("This requested OAuth 2.0 client only supports client authentication method '%s', however 'client_assertion' was provided in the request.", authMethod)
+		return fosite.ErrInvalidClient.WithHintf("This requested OAuth 2.0 client only supports client authentication method '%s', however 'client_assertion' was provided in the request.", authMethod)
 	}
+}
 
-	alg := ""
-	if len(parsed.Headers) > 0 {
-		alg = parsed.Headers[0].Algorithm
+func assertionHeaderAlg(parsed *jwt.JSONWebToken) string {
+	if len(parsed.Headers) == 0 {
+		return ""
 	}
-	expectedAlg := oidcClient.GetTokenEndpointAuthSigningAlgorithm()
+	return parsed.Headers[0].Algorithm
+}
+
+func validateAssertionAlg(alg, expectedAlg string) error {
 	if expectedAlg != "" && alg != expectedAlg {
-		return nil, fosite.ErrInvalidClient.WithHintf("The 'client_assertion' uses signing algorithm '%s' but the requested OAuth 2.0 Client enforces signing algorithm '%s'.", alg, expectedAlg)
+		return fosite.ErrInvalidClient.WithHintf("The 'client_assertion' uses signing algorithm '%s' but the requested OAuth 2.0 Client enforces signing algorithm '%s'.", alg, expectedAlg)
 	}
+	return nil
+}
 
-	var key interface{}
+func (v *AssertionVerifier) resolveAssertionKey(ctx context.Context, oidcClient fosite.OpenIDConnectClient, clientID string, parsed *jwt.JSONWebToken, authMethod, alg string) (interface{}, error) {
 	switch authMethod {
 	case "private_key_jwt":
-		key, err = v.resolvePublicKey(ctx, oidcClient, parsed)
-		if err != nil {
-			return nil, err
-		}
+		return v.resolvePublicKey(ctx, oidcClient, parsed)
 	case "client_secret_jwt":
-		key, err = v.resolveHMACKey(ctx, clientID, alg)
-		if err != nil {
-			return nil, err
-		}
+		return v.resolveHMACKey(ctx, clientID, alg)
+	default:
+		return nil, nil
 	}
+}
 
+func (v *AssertionVerifier) verifyAssertionClaims(parsed *jwt.JSONWebToken, key interface{}, clientID string) (jwt.Claims, error) {
 	var claims jwt.Claims
 	if err := parsed.Claims(key, &claims); err != nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Unable to verify the integrity of the 'client_assertion' value.").WithWrap(err).WithDebug(err.Error())
+		return jwt.Claims{}, fosite.ErrInvalidClient.WithHint("Unable to verify the integrity of the 'client_assertion' value.").WithWrap(err).WithDebug(err.Error())
 	}
 
 	now := time.Now()
@@ -142,17 +186,16 @@ func (v *AssertionVerifier) Authenticate(ctx context.Context, assertionType, ass
 		Subject: clientID,
 		Time:    now,
 	}); err != nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Unable to verify client_assertion claims (iss/sub/exp/nbf).").WithWrap(err).WithDebug(err.Error())
+		return jwt.Claims{}, fosite.ErrInvalidClient.WithHint("Unable to verify client_assertion claims (iss/sub/exp/nbf).").WithWrap(err).WithDebug(err.Error())
 	}
 
 	if !audienceAccepted(claims.Audience, v.AcceptedAudiences) {
-		return nil, fosite.ErrInvalidClient.WithHintf(
+		return jwt.Claims{}, fosite.ErrInvalidClient.WithHintf(
 			"Claim 'audience' from 'client_assertion' must match the authorization server identity ('%s').",
 			strings.Join(v.AcceptedAudiences, "' or '"))
 	}
-
 	if claims.Expiry == nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Claim 'exp' from 'client_assertion' must be set.")
+		return jwt.Claims{}, fosite.ErrInvalidClient.WithHint("Claim 'exp' from 'client_assertion' must be set.")
 	}
 
 	maxLifetime := v.MaxLifetime
@@ -164,20 +207,22 @@ func (v *AssertionVerifier) Authenticate(ctx context.Context, assertionType, ass
 		issuedAt = claims.IssuedAt.Time()
 	}
 	if claims.Expiry.Time().Sub(issuedAt) > maxLifetime {
-		return nil, fosite.ErrInvalidClient.WithHintf("The 'client_assertion' lifetime exceeds the maximum allowed duration of %s.", maxLifetime)
+		return jwt.Claims{}, fosite.ErrInvalidClient.WithHintf("The 'client_assertion' lifetime exceeds the maximum allowed duration of %s.", maxLifetime)
 	}
+	return claims, nil
+}
 
+func (v *AssertionVerifier) consumeAssertionJTI(ctx context.Context, claims jwt.Claims) error {
 	if claims.ID == "" {
-		return nil, fosite.ErrInvalidClient.WithHint("Claim 'jti' from 'client_assertion' must be set but is not.")
+		return fosite.ErrInvalidClient.WithHint("Claim 'jti' from 'client_assertion' must be set but is not.")
 	}
 	if err := v.Storage.ClientAssertionJWTValid(ctx, claims.ID); err != nil {
-		return nil, fosite.ErrJTIKnown.WithHint("Claim 'jti' from 'client_assertion' MUST only be used once.")
+		return fosite.ErrJTIKnown.WithHint("Claim 'jti' from 'client_assertion' MUST only be used once.")
 	}
 	if err := v.Storage.SetClientAssertionJWT(ctx, claims.ID, claims.Expiry.Time()); err != nil {
-		return nil, fosite.ErrServerError.WithWrap(err).WithDebug(err.Error())
+		return fosite.ErrServerError.WithWrap(err).WithDebug(err.Error())
 	}
-
-	return client, nil
+	return nil
 }
 
 func audienceAccepted(assertionAud jwt.Audience, accepted []string) bool {
@@ -216,27 +261,15 @@ func (v *AssertionVerifier) resolveHMACKey(ctx context.Context, clientID, alg st
 }
 
 func (v *AssertionVerifier) resolvePublicKey(ctx context.Context, client fosite.OpenIDConnectClient, token *jwt.JSONWebToken) (interface{}, error) {
-	set := client.GetJSONWebKeys()
-	if set == nil || len(set.Keys) == 0 {
-		if uri := client.GetJSONWebKeysURI(); uri != "" {
-			fetched, err := v.fetchJWKS(ctx, uri)
-			if err != nil {
-				return nil, fosite.ErrInvalidClient.WithHint("Failed to fetch client JWKS.").WithWrap(err).WithDebug(err.Error())
-			}
-			set = fetched
-		}
+	set, err := v.clientKeySet(ctx, client)
+	if err != nil {
+		return nil, err
 	}
 	if set == nil || len(set.Keys) == 0 {
 		return nil, fosite.ErrInvalidClient.WithHint("The OAuth 2.0 Client has no JSON Web Keys set registered, but they are needed to complete the request.")
 	}
 
-	kid := ""
-	alg := ""
-	if len(token.Headers) > 0 {
-		kid = token.Headers[0].KeyID
-		alg = token.Headers[0].Algorithm
-	}
-
+	kid, alg := tokenHeaderKidAlg(token)
 	keys := set.Keys
 	if kid != "" {
 		keys = set.Key(kid)
@@ -244,31 +277,65 @@ func (v *AssertionVerifier) resolvePublicKey(ctx context.Context, client fosite.
 	if len(keys) == 0 {
 		return nil, fosite.ErrInvalidClient.WithHintf("The JSON Web Token uses signing key with kid '%s', which could not be found.", kid)
 	}
+	if key := firstMatchingPublicKey(keys, alg); key != nil {
+		return key, nil
+	}
+	return nil, fosite.ErrInvalidClient.WithHint("Unable to find a suitable public key to verify the client_assertion.")
+}
 
+func (v *AssertionVerifier) clientKeySet(ctx context.Context, client fosite.OpenIDConnectClient) (*jose.JSONWebKeySet, error) {
+	set := client.GetJSONWebKeys()
+	if set != nil && len(set.Keys) > 0 {
+		return set, nil
+	}
+	uri := client.GetJSONWebKeysURI()
+	if uri == "" {
+		return set, nil
+	}
+	fetched, err := v.fetchJWKS(ctx, uri)
+	if err != nil {
+		return nil, fosite.ErrInvalidClient.WithHint("Failed to fetch client JWKS.").WithWrap(err).WithDebug(err.Error())
+	}
+	return fetched, nil
+}
+
+func tokenHeaderKidAlg(token *jwt.JSONWebToken) (kid, alg string) {
+	if len(token.Headers) == 0 {
+		return "", ""
+	}
+	return token.Headers[0].KeyID, token.Headers[0].Algorithm
+}
+
+func firstMatchingPublicKey(keys []jose.JSONWebKey, alg string) interface{} {
 	for _, k := range keys {
 		if !k.Valid() {
 			continue
 		}
-		switch alg {
-		case string(jose.RS256), string(jose.RS384), string(jose.RS512),
-			string(jose.PS256), string(jose.PS384), string(jose.PS512):
-			if _, ok := k.Key.(*rsa.PublicKey); ok {
-				return k.Key, nil
-			}
-		case string(jose.ES256), string(jose.ES384), string(jose.ES512):
-			if _, ok := k.Key.(*ecdsa.PublicKey); ok {
-				return k.Key, nil
-			}
-		default:
-			// Fall back to first valid key if alg not constrained above.
-			switch k.Key.(type) {
-			case *rsa.PublicKey, *ecdsa.PublicKey:
-				return k.Key, nil
-			}
+		if key := publicKeyMatchingAlg(k, alg); key != nil {
+			return key
 		}
 	}
+	return nil
+}
 
-	return nil, fosite.ErrInvalidClient.WithHint("Unable to find a suitable public key to verify the client_assertion.")
+func publicKeyMatchingAlg(k jose.JSONWebKey, alg string) interface{} {
+	switch alg {
+	case string(jose.RS256), string(jose.RS384), string(jose.RS512),
+		string(jose.PS256), string(jose.PS384), string(jose.PS512):
+		if _, ok := k.Key.(*rsa.PublicKey); ok {
+			return k.Key
+		}
+	case string(jose.ES256), string(jose.ES384), string(jose.ES512):
+		if _, ok := k.Key.(*ecdsa.PublicKey); ok {
+			return k.Key
+		}
+	default:
+		switch k.Key.(type) {
+		case *rsa.PublicKey, *ecdsa.PublicKey:
+			return k.Key
+		}
+	}
+	return nil
 }
 
 func (v *AssertionVerifier) fetchJWKS(ctx context.Context, uri string) (*jose.JSONWebKeySet, error) {

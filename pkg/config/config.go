@@ -377,32 +377,46 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if err := c.validateSecuritySecrets(); err != nil {
+		return err
+	}
+	if err := c.validateModeConfig(); err != nil {
+		return err
+	}
+	if err := c.validateRemoteIssuers(); err != nil {
+		return err
+	}
+	if err := c.validateClients(); err != nil {
+		return err
+	}
+	if c.Attestation != nil {
+		if err := c.Attestation.Validate(); err != nil {
+			return fmt.Errorf("attestation configuration: %w", err)
+		}
+	}
+	if err := c.validateDatabaseConfig(); err != nil {
+		return fmt.Errorf("database configuration: %w", err)
+	}
+	return nil
+}
 
+func (c *Config) validateSecuritySecrets() error {
 	if c.Security.JWTSecret == "" {
 		return fmt.Errorf("JWT secret is required")
 	}
-
 	if len(c.Security.JWTSecret) < 32 {
 		return fmt.Errorf("JWT secret must be at least 32 characters for security (current length: %d)", len(c.Security.JWTSecret))
 	}
-
 	if c.Security.EncryptionKey == "" {
 		return fmt.Errorf("encryption key is required")
 	}
-
 	if len(c.Security.EncryptionKey) != 32 {
 		return fmt.Errorf("encryption key must be exactly 32 bytes (256 bits) for AES-256")
 	}
+	return nil
+}
 
-	// if c.Server.Port <= 0 || c.Server.Port > 65535 {
-	// 	return fmt.Errorf("invalid server port: %d", c.Server.Port)
-	// }
-
-	// if c.Server.Host == "" {
-	// 	return fmt.Errorf("server host is required")
-	// }
-
-	// Validate mode-specific configuration
+func (c *Config) validateModeConfig() error {
 	if c.IsLocalMode() {
 		if len(c.Users) == 0 {
 			return fmt.Errorf("local mode requires at least one user to be configured")
@@ -410,103 +424,97 @@ func (c *Config) Validate() error {
 		if c.UpstreamProvider.ProviderURL != "" {
 			return fmt.Errorf("upstream_provider should not be configured in local mode")
 		}
-	} else if c.IsProxyMode() {
-		// Check if upstream provider is configured either in YAML (legacy) or environment variables (new)
-		hasYAMLConfig := c.UpstreamProvider.ProviderURL != "" && c.UpstreamProvider.ProviderURL != "https://example.com"
-		hasEnvConfig := os.Getenv("UPSTREAM_PROVIDER_URL") != ""
-
-		if !hasYAMLConfig && !hasEnvConfig {
-			return fmt.Errorf("proxy mode requires upstream_provider.provider_url to be configured either in config.yaml or via UPSTREAM_PROVIDER_URL environment variable")
-		}
-		// Users can be configured in proxy mode but will be ignored
+		return nil
 	}
-
-	if err := c.validateRemoteIssuers(); err != nil {
-		return err
+	if !c.IsProxyMode() {
+		return nil
 	}
+	hasYAMLConfig := c.UpstreamProvider.ProviderURL != "" && c.UpstreamProvider.ProviderURL != "https://example.com"
+	hasEnvConfig := os.Getenv("UPSTREAM_PROVIDER_URL") != ""
+	if !hasYAMLConfig && !hasEnvConfig {
+		return fmt.Errorf("proxy mode requires upstream_provider.provider_url to be configured either in config.yaml or via UPSTREAM_PROVIDER_URL environment variable")
+	}
+	return nil
+}
 
-	// Validate clients
+func (c *Config) validateClients() error {
 	for i, client := range c.Clients {
 		if client.ID == "" {
 			return fmt.Errorf("client %d: client ID is required", i)
 		}
-
-		// Skip disabled clients
 		if !client.IsEnabled() {
 			continue
 		}
-
-		// Public clients don't need secrets, but confidential clients do.
-		// Exceptions: attestation auth and private_key_jwt (asymmetric) don't require a shared secret.
-		needsSecret := !client.Public &&
-			!client.HasAttestationAuth() &&
-			client.TokenEndpointAuthMethod != "private_key_jwt"
-		if needsSecret && client.Secret == "" {
-			return fmt.Errorf("client %s: client secret is required for confidential clients", client.ID)
-		}
-		if client.TokenEndpointAuthMethod == "private_key_jwt" && client.Jwks == "" && client.JwksURI == "" {
-			return fmt.Errorf("client %s: private_key_jwt requires jwks or jwks_uri", client.ID)
-		}
-		if client.TokenEndpointAuthMethod == "client_secret_jwt" && client.Secret == "" {
-			return fmt.Errorf("client %s: client_secret_jwt requires a client secret", client.ID)
-		}
-
-		// Validate grant types
-		for _, grantType := range client.GrantTypes {
-			if !isValidGrantType(grantType) {
-				return fmt.Errorf("client %s: invalid grant type: %s", client.ID, grantType)
-			}
-		}
-
-		// Validate token endpoint auth method
-		if !isValidTokenEndpointAuthMethod(client.TokenEndpointAuthMethod) {
-			return fmt.Errorf("client %s: invalid token endpoint auth method: %s", client.ID, client.TokenEndpointAuthMethod)
-		}
-
-		// Validate attestation configuration if using attestation auth
-		if client.HasAttestationAuth() {
-			if client.AttestationConfig == nil {
-				return fmt.Errorf("client %s: attestation configuration required for attestation-based auth", client.ID)
-			}
-			if err := c.validateAttestationConfig(client); err != nil {
-				return fmt.Errorf("client %s: %w", client.ID, err)
-			}
-		}
-
-		// Authorization code flow requires redirect URIs
-		if contains(client.GrantTypes, "authorization_code") && len(client.RedirectURIs) == 0 {
-			return fmt.Errorf("client %s: redirect URIs required for authorization_code grant", client.ID)
-		}
-
-		// Validate that all redirect URIs are absolute (including custom schemes)
-		// or normalized local paths (starting with "/")
-		for _, uri := range client.RedirectURIs {
-			if uri == "" {
-				return fmt.Errorf("client %s: redirect URI cannot be empty", client.ID)
-			}
-			if strings.HasPrefix(uri, "/") {
-				continue
-			}
-
-			parsedURI, err := url.Parse(uri)
-			if err != nil || !parsedURI.IsAbs() {
-				return fmt.Errorf("client %s: redirect URI must be absolute or normalized: %s", client.ID, uri)
-			}
+		if err := c.validateEnabledClient(client); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	// Validate attestation configuration if present
-	if c.Attestation != nil {
-		if err := c.Attestation.Validate(); err != nil {
-			return fmt.Errorf("attestation configuration: %w", err)
+func (c *Config) validateEnabledClient(client ClientConfig) error {
+	if err := validateClientSecrets(client); err != nil {
+		return err
+	}
+	for _, grantType := range client.GrantTypes {
+		if !isValidGrantType(grantType) {
+			return fmt.Errorf("client %s: invalid grant type: %s", client.ID, grantType)
 		}
 	}
-
-	// Validate database configuration
-	if err := c.validateDatabaseConfig(); err != nil {
-		return fmt.Errorf("database configuration: %w", err)
+	if !isValidTokenEndpointAuthMethod(client.TokenEndpointAuthMethod) {
+		return fmt.Errorf("client %s: invalid token endpoint auth method: %s", client.ID, client.TokenEndpointAuthMethod)
 	}
+	if err := c.validateClientAttestation(client); err != nil {
+		return err
+	}
+	if contains(client.GrantTypes, "authorization_code") && len(client.RedirectURIs) == 0 {
+		return fmt.Errorf("client %s: redirect URIs required for authorization_code grant", client.ID)
+	}
+	return validateClientRedirectURIs(client)
+}
 
+func validateClientSecrets(client ClientConfig) error {
+	needsSecret := !client.Public &&
+		!client.HasAttestationAuth() &&
+		client.TokenEndpointAuthMethod != "private_key_jwt"
+	if needsSecret && client.Secret == "" {
+		return fmt.Errorf("client %s: client secret is required for confidential clients", client.ID)
+	}
+	if client.TokenEndpointAuthMethod == "private_key_jwt" && client.Jwks == "" && client.JwksURI == "" {
+		return fmt.Errorf("client %s: private_key_jwt requires jwks or jwks_uri", client.ID)
+	}
+	if client.TokenEndpointAuthMethod == "client_secret_jwt" && client.Secret == "" {
+		return fmt.Errorf("client %s: client_secret_jwt requires a client secret", client.ID)
+	}
+	return nil
+}
+
+func (c *Config) validateClientAttestation(client ClientConfig) error {
+	if !client.HasAttestationAuth() {
+		return nil
+	}
+	if client.AttestationConfig == nil {
+		return fmt.Errorf("client %s: attestation configuration required for attestation-based auth", client.ID)
+	}
+	if err := c.validateAttestationConfig(client); err != nil {
+		return fmt.Errorf("client %s: %w", client.ID, err)
+	}
+	return nil
+}
+
+func validateClientRedirectURIs(client ClientConfig) error {
+	for _, uri := range client.RedirectURIs {
+		if uri == "" {
+			return fmt.Errorf("client %s: redirect URI cannot be empty", client.ID)
+		}
+		if strings.HasPrefix(uri, "/") {
+			continue
+		}
+		parsedURI, err := url.Parse(uri)
+		if err != nil || !parsedURI.IsAbs() {
+			return fmt.Errorf("client %s: redirect URI must be absolute or normalized: %s", client.ID, uri)
+		}
+	}
 	return nil
 }
 
@@ -614,7 +622,19 @@ func (c *Config) IsLocalMode() bool {
 
 // SetDefaults sets default values for configuration options that are not specified
 func (c *Config) SetDefaults() {
-	// Set default security values
+	c.setSecurityExpiryDefaults()
+	c.setDatabaseDefaults()
+	c.setAPIProtectionDefaults()
+	if c.Attestation == nil {
+		c.Attestation = &AttestationConfig{}
+	}
+	c.setDPoPDefaults()
+	c.setCIMDDefaults()
+	c.setUpstreamPromptPolicyDefaults()
+	c.setNamedUpstreamPromptPolicyDefaults()
+}
+
+func (c *Config) setSecurityExpiryDefaults() {
 	if c.Security.TokenExpirySeconds == 0 {
 		c.Security.TokenExpirySeconds = 3600 // 1 hour
 	}
@@ -627,40 +647,36 @@ func (c *Config) SetDefaults() {
 	if c.Security.DeviceCodeExpirySeconds == 0 {
 		c.Security.DeviceCodeExpirySeconds = 1800 // 30 minutes
 	}
+}
 
-	// Set default database values
+func (c *Config) setDatabaseDefaults() {
 	if c.Database.Type == "" {
 		c.Database.Type = "memory" // Default to memory storex
 	}
 	if c.Database.Path == "" && c.Database.Type == "sqlite" {
 		c.Database.Path = "oauth2.db" // Default SQLite path
 	}
+}
 
-	// Set default API protection values (disabled by default for security)
-	// These should be explicitly enabled by administrators
+func (c *Config) setAPIProtectionDefaults() {
 	if !c.Security.EnableRegistrationAPI && os.Getenv("ENABLE_REGISTRATION_API") == "" {
-		// Default is false - registration API is disabled
 		c.Security.EnableRegistrationAPI = false
 	}
 	if !c.Security.EnableTrustAnchorAPI && os.Getenv("ENABLE_TRUST_ANCHOR_API") == "" {
-		// Default is false - trust anchor API is disabled
 		c.Security.EnableTrustAnchorAPI = false
 	}
+}
 
-	// Ensure attestation block exists so handlers can safely check fields
-	if c.Attestation == nil {
-		c.Attestation = &AttestationConfig{}
-	}
-
-	// DPoP defaults (disabled unless explicitly enabled)
+func (c *Config) setDPoPDefaults() {
 	if c.DPoP == nil {
 		c.DPoP = &DPoPConfig{}
 	}
 	if c.DPoP.MaxClockSkewSeconds <= 0 {
 		c.DPoP.MaxClockSkewSeconds = 120
 	}
+}
 
-	// Set default CIMD configuration
+func (c *Config) setCIMDDefaults() {
 	if c.CIMD == nil {
 		c.CIMD = &CIMDConfig{}
 	}
@@ -673,8 +689,9 @@ func (c *Config) SetDefaults() {
 	if c.CIMD.FetchWindowSeconds == 0 {
 		c.CIMD.FetchWindowSeconds = 60 // default window in seconds
 	}
+}
 
-	// Upstream prompt policy defaults (safe even when disabled)
+func (c *Config) setUpstreamPromptPolicyDefaults() {
 	if c.UpstreamPromptPolicy.Mode == "" {
 		c.UpstreamPromptPolicy.Mode = "set_if_missing"
 	}
@@ -693,8 +710,9 @@ func (c *Config) SetDefaults() {
 	if c.UpstreamPromptPolicy.CustomCredentialConfigurationID == "" {
 		c.UpstreamPromptPolicy.CustomCredentialConfigurationID = "CUSTOM"
 	}
+}
 
-	// Named upstream prompt policies defaults
+func (c *Config) setNamedUpstreamPromptPolicyDefaults() {
 	for i := range c.UpstreamPromptPolicies {
 		if strings.TrimSpace(c.UpstreamPromptPolicies[i].Name) == "" {
 			continue
