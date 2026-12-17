@@ -1,5 +1,9 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/oauth_test_helpers.sh
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 set -euo pipefail
 
 # Test CIMD (Client ID Metadata Document) auto-registration flow
@@ -100,8 +104,10 @@ if ! curl -s "$SERVER_URL/health" > /dev/null; then
     exit 1
 fi
 
-echo "🔍 Triggering authorization request with client_id=$METADATA_URL"
-AUTH_URL="$SERVER_URL/authorize?response_type=code&client_id=$METADATA_URL&redirect_uri=${METADATA_BASE}/callback&scope=openid&state=teststate"
+echo "🔍 Pushing authorization request with client_id=$METADATA_URL"
+OAUTH_PARAMS="response_type=code&redirect_uri=$(oauth_urlencode "${METADATA_BASE}/callback")&scope=openid&state=teststate"
+REQUEST_URI=$(oauth_par_push "$SERVER_URL" "$METADATA_URL" "" "$OAUTH_PARAMS")
+AUTH_URL=$(oauth_authorize_url "$SERVER_URL" "$METADATA_URL" "$REQUEST_URI")
 
 RESP=$(curl -s -i -X GET "$AUTH_URL" -H "Accept: text/html")
 

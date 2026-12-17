@@ -4,6 +4,9 @@
 # This script tests the authorization-introspection endpoint in proxy mode
 # where proxy tokens are translated to upstream tokens for userinfo calls
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 # Test configuration - use environment variables with defaults
 TEST_USERNAME="${TEST_USERNAME:-john.doe}"
 TEST_PASSWORD="${TEST_PASSWORD:-password123}"
@@ -83,8 +86,10 @@ STEP2_PASS=true
 # Step 3: Perform authorization code flow to get proxy token
 print_status "info" "Performing authorization code flow..."
 
-# Get authorization code - handle proxy flow
-AUTH_URL="$SERVER_URL/authorize?response_type=code&client_id=$CLIENT_ID&redirect_uri=${SERVER_URL}/callback&scope=openid%20profile%20email&state=test_state"
+# Get authorization code - handle proxy flow (PAR, then request_uri)
+PAR_BODY="response_type=code&redirect_uri=$(oauth_urlencode "${SERVER_URL}/callback")&scope=$(oauth_urlencode "openid profile email")&state=test_state"
+REQUEST_URI=$(oauth_par_push "$SERVER_URL" "$CLIENT_ID" "$CLIENT_SECRET" "$PAR_BODY") || exit 1
+AUTH_URL=$(oauth_authorize_url "$SERVER_URL" "$CLIENT_ID" "$REQUEST_URI")
 
 echo "Making authorization request..."
 # First, make the auth request (will redirect to upstream)

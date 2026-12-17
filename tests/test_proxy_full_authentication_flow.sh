@@ -8,6 +8,9 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 echo "🧪 Complete User Authentication Flow Test (Proxy Mode)"
 echo "======================================================"
 
@@ -89,13 +92,16 @@ echo "🔐 Step 3: Initiating authorization request..."
 STATE="test-state-$(date +%s)"
 NONCE="test-nonce-$(date +%s)"
 
-# URL-encode the scope parameter
-ENCODED_SCOPE=$(echo "$TEST_SCOPE" | sed 's/ /%20/g')
+# Each front-channel GET consumes the pushed request, so refresh before every call.
+refresh_auth_url() {
+  local body="response_type=code&redirect_uri=$(oauth_urlencode "$TEST_REDIRECT_URI")&scope=$(oauth_urlencode "$TEST_SCOPE")&state=$(oauth_urlencode "$STATE")&nonce=$(oauth_urlencode "$NONCE")"
+  local request_uri
+  request_uri=$(oauth_par_push "$OAUTH2_SERVER_URL" "$TEST_CLIENT_ID" "$TEST_CLIENT_SECRET" "$body") || return 1
+  AUTH_URL=$(oauth_authorize_url "$OAUTH2_SERVER_URL" "$TEST_CLIENT_ID" "$request_uri")
+  echo "   Authorization URL: $AUTH_URL"
+}
 
-# Make authorization request
-AUTH_URL="$OAUTH2_SERVER_URL/authorize?client_id=$TEST_CLIENT_ID&redirect_uri=$TEST_REDIRECT_URI&response_type=code&scope=$ENCODED_SCOPE&state=$STATE&nonce=$NONCE"
-
-echo "   Authorization URL: $AUTH_URL"
+refresh_auth_url || exit 1
 
 # First, let's try a simple request without following redirects to see what happens
 echo ""
@@ -111,6 +117,7 @@ else
 fi
 
 echo "   Making authorization request with curl..."
+refresh_auth_url || exit 1
 echo "   URL: $AUTH_URL"
 
 # Try a simple curl first to see if it connects
@@ -120,6 +127,9 @@ else
     echo "   ❌ Curl command failed"
     exit 1
 fi
+
+# The connectivity check consumed the pushed request.
+refresh_auth_url || exit 1
 
 # Now try the original command
 AUTH_RESPONSE=$(curl -s -w "HTTP_CODE:%{http_code}\n" \
@@ -152,6 +162,9 @@ if echo "$AUTH_RESPONSE" | grep -Eq "HTTP_CODE:(302|303)"; then
     REDIRECT_CODE=$(echo "$AUTH_RESPONSE" | grep "HTTP_CODE:" | sed 's/HTTP_CODE://')
     echo "✅ Got redirect response ($REDIRECT_CODE) as expected"
     
+    # The status check consumed the pushed request.
+    refresh_auth_url || exit 1
+
     # Now try following redirects with a shorter timeout
     echo ""
     echo "🔄 Step 4b: Following authorization redirect chain..."

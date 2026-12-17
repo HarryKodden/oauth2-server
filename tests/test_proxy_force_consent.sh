@@ -6,6 +6,9 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 echo "🧪 Force Consent Interception Test (Proxy Mode)"
 echo "=============================================="
 
@@ -89,10 +92,19 @@ echo "🧪 Step 3: Initiating authorization request..."
 # Generate state (no PKCE for shorter URL)
 STATE="test-state-$(date +%s)"
 
-# Start authorization flow
-AUTH_URL="$OAUTH2_SERVER_URL/authorize"
+# Public client: PAR with an empty secret, then authorize with request_uri only.
+# Each front-channel GET consumes the pushed request, so every authorize call pushes again.
+par_authorize_url() {
+  local state="$1"
+  local body="response_type=code&redirect_uri=$(oauth_urlencode "$TEST_REDIRECT_URI")&scope=$(oauth_urlencode "$TEST_SCOPE")&state=$(oauth_urlencode "$state")"
+  local request_uri
+  request_uri=$(oauth_par_push "$OAUTH2_SERVER_URL" "$CLIENT_ID" "" "$body") || return 1
+  oauth_authorize_url "$OAUTH2_SERVER_URL" "$CLIENT_ID" "$request_uri"
+}
 
-echo "📤 Authorization URL: $AUTH_URL with parameters"
+AUTH_URL=$(par_authorize_url "$STATE") || exit 1
+
+echo "📤 Authorization URL: $AUTH_URL"
 echo "  response_type: code"
 echo "  client_id: $CLIENT_ID"
 echo "  redirect_uri: $TEST_REDIRECT_URI"
@@ -105,12 +117,7 @@ echo "Making request to: $AUTH_URL"
 # First, check that we get a redirect
 AUTH_CHECK=$(curl -s -w "HTTP_CODE:%{http_code}\n" \
   --connect-timeout 5 --max-time 10 \
-  -G "$AUTH_URL" \
-  --data-urlencode "response_type=code" \
-  --data-urlencode "client_id=$CLIENT_ID" \
-  --data-urlencode "redirect_uri=$TEST_REDIRECT_URI" \
-  --data-urlencode "scope=$TEST_SCOPE" \
-  --data-urlencode "state=$STATE")
+  "$AUTH_URL")
 
 HTTP_CODE=$(echo "$AUTH_CHECK" | grep "HTTP_CODE:" | sed 's/HTTP_CODE://')
 
@@ -122,15 +129,13 @@ fi
 
 echo "✅ Authorization endpoint returned redirect ($HTTP_CODE) as expected"
 
+# The redirect check consumed the pushed request. Push again before following redirects.
+AUTH_URL=$(par_authorize_url "$STATE") || exit 1
+
 # Now follow redirects to get the final response (consent screen)
 echo "Following redirects with curl..."
 AUTH_RESPONSE=$(timeout 30 curl -s -L --connect-timeout 5 --max-time 15 \
-  -G "$AUTH_URL" \
-  --data-urlencode "response_type=code" \
-  --data-urlencode "client_id=$CLIENT_ID" \
-  --data-urlencode "redirect_uri=$TEST_REDIRECT_URI" \
-  --data-urlencode "scope=$TEST_SCOPE" \
-  --data-urlencode "state=$STATE" \
+  "$AUTH_URL" \
   || echo "TIMEOUT")
 
 if [ "$AUTH_RESPONSE" = "TIMEOUT" ]; then
@@ -239,13 +244,9 @@ echo "🧪 Step 6: Testing consent denial..."
 NEW_STATE="deny-state-$(date +%s)"
 
 echo "📤 Starting new authorization flow for denial test"
+AUTH_URL=$(par_authorize_url "$NEW_STATE") || exit 1
 NEW_AUTH_RESPONSE=$(timeout 30 curl -s -L --connect-timeout 5 --max-time 15 \
-  -G "$AUTH_URL" \
-  --data-urlencode "response_type=code" \
-  --data-urlencode "client_id=$CLIENT_ID" \
-  --data-urlencode "redirect_uri=$TEST_REDIRECT_URI" \
-  --data-urlencode "scope=$TEST_SCOPE" \
-  --data-urlencode "state=$NEW_STATE" \
+  "$AUTH_URL" \
   || echo "TIMEOUT")
 
 if [ "$NEW_AUTH_RESPONSE" = "TIMEOUT" ]; then

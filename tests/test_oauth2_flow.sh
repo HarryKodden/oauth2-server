@@ -1,5 +1,9 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/oauth_test_helpers.sh
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 echo "=== Automated OAuth2 Authorization Code Flow Test ==="
 echo "This script tests the complete OAuth2 authorization code flow with PKCE."
 echo "Assumes the OAuth2 server is already running on localhost:8080."
@@ -83,18 +87,18 @@ CODE_CHALLENGE_METHOD="S256"
 CODE_VERIFIER="testchallenge12345678901234567890123456789012"  # Must be 43-128 chars
 CODE_CHALLENGE=$(echo -n "$CODE_VERIFIER" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
 
-AUTH_URL="${SERVER_URL}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${REDIRECT_URI}&scope=${SCOPE}&state=teststate123&code_challenge=${CODE_CHALLENGE}&code_challenge_method=${CODE_CHALLENGE_METHOD}"
+OAUTH_PARAMS="response_type=code&redirect_uri=$(oauth_urlencode "$REDIRECT_URI")&scope=$(oauth_urlencode "$SCOPE")&state=teststate123&code_challenge=${CODE_CHALLENGE}&code_challenge_method=${CODE_CHALLENGE_METHOD}"
+REQUEST_URI=$(oauth_par_push "$SERVER_URL" "$CLIENT_ID" "" "$OAUTH_PARAMS") || exit 1
+AUTH_URL=$(oauth_authorize_url "$SERVER_URL" "$CLIENT_ID" "$REQUEST_URI")
 
 print_status "Authorization URL: $AUTH_URL"
 
 # Step 3: Simulate user login and get authorization code
 print_status "Step 3: Simulating user login and getting authorization code..."
 
-# First, make a GET request to the authorization endpoint to get any session cookies
-# Use a minimal URL for the GET request to avoid URL length issues
-MINIMAL_AUTH_URL="${SERVER_URL}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${REDIRECT_URI}&scope=openid&state=teststate123"
+# GET /authorize with the pushed request_uri to obtain the login form and session cookies.
 print_status "Making initial GET request to authorization endpoint..."
-INITIAL_RESPONSE=$(curl -s -i -c /tmp/cookies.txt "$MINIMAL_AUTH_URL")
+INITIAL_RESPONSE=$(curl -s -i -c /tmp/cookies.txt "$AUTH_URL")
 
 # Check if we got a login form (should contain HTML with form elements)
 if echo "$INITIAL_RESPONSE" | grep -q "login\|Login\|username\|password"; then

@@ -1,5 +1,9 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/oauth_test_helpers.sh
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 echo "🔄 Basic Refresh Token Test"
 echo "==========================="
 echo "Testing refresh token functionality:"
@@ -92,8 +96,9 @@ print_status "Step 2: Performing authorization code flow to obtain initial token
 
 # PKCE is enforced for the authorization code flow
 generate_pkce
-SCOPE_ENCODED=$(echo "$SCOPE" | sed 's/ /%20/g')
-AUTH_URL="${SERVER_URL}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${REDIRECT_URI}&scope=${SCOPE_ENCODED}&state=teststate123&code_challenge=${CODE_CHALLENGE}&code_challenge_method=S256"
+OAUTH_PARAMS="response_type=code&redirect_uri=$(oauth_urlencode "$REDIRECT_URI")&scope=$(oauth_urlencode "$SCOPE")&state=teststate123&code_challenge=${CODE_CHALLENGE}&code_challenge_method=S256"
+REQUEST_URI=$(oauth_par_push "$SERVER_URL" "$CLIENT_ID" "$CLIENT_SECRET" "$OAUTH_PARAMS") || exit 1
+AUTH_URL=$(oauth_authorize_url "$SERVER_URL" "$CLIENT_ID" "$REQUEST_URI")
 
 print_status "Authorization URL (with PKCE): $AUTH_URL"
 
@@ -101,11 +106,6 @@ print_status "Authorization URL (with PKCE): $AUTH_URL"
 print_status "Making GET request to authorization endpoint..."
 print_status "Checking if server is still running..."
 curl -s ${OAUTH2_SERVER_URL:-http://localhost:8080}/health && print_status "Server is still running" || print_error "Server is not responding to health check"
-
-print_status "Testing simple authorize endpoint access..."
-SIMPLE_AUTH_RESPONSE=$(curl -s -i "${SERVER_URL}/authorize?response_type=code&client_id=$CLIENT_ID&redirect_uri=$REDIRECT_URI&scope=openid&state=teststate123")
-print_status "Simple auth response:"
-echo "$SIMPLE_AUTH_RESPONSE" | head -10
 
 INITIAL_RESPONSE=$(curl -s -i -c /tmp/cookies.txt "$AUTH_URL")
 

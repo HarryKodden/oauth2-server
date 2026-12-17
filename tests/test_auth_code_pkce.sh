@@ -1,5 +1,9 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/oauth_test_helpers.sh
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 # Test configuration - use environment variables with defaults
 TEST_USERNAME="${TEST_USERNAME:-john.doe}"
 TEST_PASSWORD="${TEST_PASSWORD:-password123}"
@@ -56,17 +60,20 @@ echo ""
 echo "📋 Step 2: Building authorization URL..."
 
 # URL encode parameters
-ENCODED_REDIRECT_URI=$(printf '%s' "$REDIRECT_URI" | jq -sRr @uri)
-ENCODED_SCOPE=$(printf '%s' "$SCOPE" | jq -sRr @uri)
+ENCODED_REDIRECT_URI=$(oauth_urlencode "$REDIRECT_URI")
+ENCODED_SCOPE=$(oauth_urlencode "$SCOPE")
 
-AUTHORIZATION_URL="${BASE_URL}/authorize"
-AUTHORIZATION_URL+="?response_type=code"
-AUTHORIZATION_URL+="&client_id=${CLIENT_ID}"
-AUTHORIZATION_URL+="&redirect_uri=${ENCODED_REDIRECT_URI}"
-AUTHORIZATION_URL+="&scope=${ENCODED_SCOPE}"
-AUTHORIZATION_URL+="&state=${STATE}"
-AUTHORIZATION_URL+="&code_challenge=${CODE_CHALLENGE}"
-AUTHORIZATION_URL+="&code_challenge_method=S256"
+OAUTH_PARAMS="response_type=code"
+OAUTH_PARAMS+="&client_id=${CLIENT_ID}"
+OAUTH_PARAMS+="&redirect_uri=${ENCODED_REDIRECT_URI}"
+OAUTH_PARAMS+="&scope=${ENCODED_SCOPE}"
+OAUTH_PARAMS+="&state=${STATE}"
+OAUTH_PARAMS+="&code_challenge=${CODE_CHALLENGE}"
+OAUTH_PARAMS+="&code_challenge_method=S256"
+
+echo "📤 Pushing authorization request..."
+REQUEST_URI=$(oauth_par_push "$BASE_URL" "$CLIENT_ID" "$CLIENT_SECRET" "$OAUTH_PARAMS") || exit 1
+AUTHORIZATION_URL=$(oauth_authorize_url "$BASE_URL" "$CLIENT_ID" "$REQUEST_URI")
 
 echo "🔗 Authorization URL:"
 echo "$AUTHORIZATION_URL"
@@ -95,11 +102,11 @@ echo "📋 Authorization endpoint responded (should show login form or redirect)
         # Extract any hidden form fields or session cookies
         COOKIES=$(echo "$AUTH_RESPONSE" | grep -i "set-cookie" | cut -d' ' -f2- | tr '\n' ';' | sed 's/;$//')
         
-        # Simulate login form submission - this should immediately authorize
-        LOGIN_DATA="username=$TEST_USERNAME&password=$TEST_PASSWORD"
+        # Login keeps the original OAuth params. Do not resend request_uri; the GET consumed PAR.
+        LOGIN_DATA="username=$TEST_USERNAME&password=$TEST_PASSWORD&${OAUTH_PARAMS}"
         
         echo "🔐 Submitting login credentials..."
-        LOGIN_RESPONSE=$(curl -s -i -X POST "${BASE_URL}/authorize?$(echo "$AUTHORIZATION_URL" | cut -d'?' -f2)" \
+        LOGIN_RESPONSE=$(curl -s -i -X POST "${BASE_URL}/authorize" \
           -H "Content-Type: application/x-www-form-urlencoded" \
           -H "Cookie: $COOKIES" \
           -d "$LOGIN_DATA")
@@ -231,17 +238,9 @@ echo "📋 Authorization endpoint responded (should show login form or redirect)
         else
             echo "❌ No redirect location found in consent response"
             echo "Response headers:"
-            echo "$CONSENT_RESPONSE" | head -20
+            echo "$LOGIN_RESPONSE" | head -20
             exit 1
         fi
-        
-    else
-        echo "❌ Login failed or no consent form received"
-        echo "Response:"
-        echo "$LOGIN_RESPONSE" | head -20
-        exit 1
-    fi
-    
 else
     echo "❌ No login form received from authorization endpoint"
     echo "Response:"

@@ -10,6 +10,9 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 SERVER_URL="${SERVER_URL:-http://localhost:8080}"
 MOCK_PROVIDER_URL="${MOCK_PROVIDER_URL:-http://localhost:9999}"
 API_KEY="${API_KEY:-super-secure-random-api-key-change-in-production-32-chars-minimum}"
@@ -143,22 +146,32 @@ CLIENT_RESPONSE=$(curl -s -X POST "$SERVER_URL/register" \
   }")
 
 CLIENT_ID=$(echo "$CLIENT_RESPONSE" | grep -o '"client_id":"[^"]*"' | head -1 | cut -d'"' -f4 || true)
-if [ -z "$CLIENT_ID" ]; then
+CLIENT_SECRET=$(echo "$CLIENT_RESPONSE" | grep -o '"client_secret":"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+if [ -z "$CLIENT_ID" ] || [ -z "$CLIENT_SECRET" ]; then
   print_status "error" "Failed to register test client"
   echo "Response: $CLIENT_RESPONSE"
   exit 1
 fi
 print_status "success" "Client registered: $CLIENT_ID"
 
+# Each case is a separate front-channel authorize, so each pushes its own PAR.
+authorize_case() {
+  local scope="$1"
+  local extra="${2:-}"
+  local body="response_type=code&redirect_uri=$(oauth_urlencode "${SERVER_URL}/callback")&scope=$(oauth_urlencode "$scope")&state=$(oauth_urlencode "$STATE")"
+  if [ -n "$extra" ]; then
+    body="${body}&${extra}"
+  fi
+  local request_uri auth_url
+  request_uri=$(oauth_par_push "$SERVER_URL" "$CLIENT_ID" "$CLIENT_SECRET" "$body") || return 1
+  auth_url=$(oauth_authorize_url "$SERVER_URL" "$CLIENT_ID" "$request_uri")
+  curl -s -i "$auth_url"
+}
+
 STATE="state-$(date +%s)"
 
 print_status "info" "Case 1: scope contains eduID => expect prompt=login"
-RESP1=$(curl -s -i -G "$SERVER_URL/authorize" \
-  --data-urlencode "response_type=code" \
-  --data-urlencode "client_id=$CLIENT_ID" \
-  --data-urlencode "redirect_uri=${SERVER_URL}/callback" \
-  --data-urlencode "scope=openid eduID" \
-  --data-urlencode "state=$STATE")
+RESP1=$(authorize_case "openid eduID") || exit 1
 
 LOC1=$(echo "$RESP1" | extract_location)
 if [ -z "$LOC1" ]; then
@@ -176,13 +189,7 @@ print_status "success" "prompt=login applied (scope match)"
 
 print_status "info" "Case 2: authorization_details match => expect prompt=login and authorization_details forwarded"
 AUTHZ_DETAILS='[{"type":"openid_credential","credential_configuration_id":"eduID"}]'
-RESP2=$(curl -s -i -G "$SERVER_URL/authorize" \
-  --data-urlencode "response_type=code" \
-  --data-urlencode "client_id=$CLIENT_ID" \
-  --data-urlencode "redirect_uri=${SERVER_URL}/callback" \
-  --data-urlencode "scope=openid" \
-  --data-urlencode "authorization_details=$AUTHZ_DETAILS" \
-  --data-urlencode "state=$STATE")
+RESP2=$(authorize_case "openid" "authorization_details=$(oauth_urlencode "$AUTHZ_DETAILS")") || exit 1
 
 LOC2=$(echo "$RESP2" | extract_location)
 if [ -z "$LOC2" ]; then
@@ -205,12 +212,7 @@ fi
 print_status "success" "prompt=login applied and authorization_details forwarded"
 
 print_status "info" "Case 3: no match => expect no prompt parameter"
-RESP3=$(curl -s -i -G "$SERVER_URL/authorize" \
-  --data-urlencode "response_type=code" \
-  --data-urlencode "client_id=$CLIENT_ID" \
-  --data-urlencode "redirect_uri=${SERVER_URL}/callback" \
-  --data-urlencode "scope=openid" \
-  --data-urlencode "state=$STATE")
+RESP3=$(authorize_case "openid") || exit 1
 
 LOC3=$(echo "$RESP3" | extract_location)
 if [ -z "$LOC3" ]; then

@@ -321,6 +321,7 @@ func (h *AuthorizeHandler) mergeProxyPAR(w http.ResponseWriter, r *http.Request)
 		r.Form.Set("client_id", parRequest.ClientID)
 		h.Log.Printf("🔄 [PROXY-AUTH] [PAR] Set client_id from stored request: %s", parRequest.ClientID)
 	}
+	dropConsumedRequestURI(r)
 
 	if r.Method == http.MethodHead {
 		h.Log.Printf("🔍 [PROXY-AUTH] [PAR] Skipping PAR deletion for HEAD request")
@@ -738,6 +739,11 @@ func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r
 	if err := r.ParseForm(); err != nil {
 		h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Failed to parse form: %v", err)
 		writePARError(w, http.StatusBadRequest, "invalid_request", "Invalid form data")
+		return
+	}
+
+	// CIMD clients are created on first use. With PAR required, /par is that first request.
+	if !h.ensureCIMDClient(r.Context(), w, r) {
 		return
 	}
 

@@ -8,6 +8,9 @@
 # issuer_state: the redirect to the IdP must include the policy prompt, and
 # privileged introspection must still return the original issuer_state.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 # Test configuration - use environment variables with defaults
 TEST_USERNAME="${TEST_USERNAME:-john.doe}"
 TEST_PASSWORD="${TEST_PASSWORD:-password123}"
@@ -26,29 +29,6 @@ echo ""
 SERVER_URL="${OAUTH2_SERVER_URL:-http://localhost:8080}"
 MOCK_PROVIDER_URL="http://localhost:9999"
 API_KEY="${API_KEY:-test-api-key}"
-
-# Function to URL encode a string
-url_encode() {
-    local string="$1"
-    local encoded=""
-    local length="${#string}"
-    for (( i = 0; i < length; i++ )); do
-        local char="${string:i:1}"
-        case "$char" in
-            [a-zA-Z0-9.~_-])
-                encoded+="$char"
-                ;;
-            ' ')
-                encoded+="%20"
-                ;;
-            *)
-                printf -v hex '%02X' "'$char"
-                encoded+="%$hex"
-                ;;
-        esac
-    done
-    echo "$encoded"
-}
 
 # Initialize test results
 STEP1_PASS=false
@@ -228,10 +208,14 @@ echo "🎲 State: ${STATE:0:20}..."
 ISSUER_STATE=$(openssl rand -base64 32 | tr -d "=+/" | cut -c1-32)
 echo "🎲 Issuer State: ${ISSUER_STATE:0:20}..."
 
-# Build authorization URL for proxy
-ENCODED_SCOPE=$(url_encode "$TEST_SCOPE")
+# Public client: push PAR with an empty secret, then authorize with request_uri only.
 CLAIMS_PARAM="edumember_is_member_of"
-AUTH_URL="$SERVER_URL/authorize?response_type=code&client_id=$TEST_CLIENT_ID&redirect_uri=$SERVER_URL/oauth/callback&state=$STATE&scope=$ENCODED_SCOPE&claims=$CLAIMS_PARAM&code_challenge=$CODE_CHALLENGE&code_challenge_method=S256&issuer_state=$ISSUER_STATE"
+PAR_BODY="response_type=code&redirect_uri=$(oauth_urlencode "$SERVER_URL/oauth/callback")&state=$(oauth_urlencode "$STATE")&scope=$(oauth_urlencode "$TEST_SCOPE")&claims=$(oauth_urlencode "$CLAIMS_PARAM")&code_challenge=$(oauth_urlencode "$CODE_CHALLENGE")&code_challenge_method=S256&issuer_state=$(oauth_urlencode "$ISSUER_STATE")"
+REQUEST_URI=$(oauth_par_push "$SERVER_URL" "$TEST_CLIENT_ID" "" "$PAR_BODY") || {
+    print_status "error" "PAR request failed"
+    exit 1
+}
+AUTH_URL=$(oauth_authorize_url "$SERVER_URL" "$TEST_CLIENT_ID" "$REQUEST_URI")
 
 echo "🔗 Proxy Authorization URL: $AUTH_URL"
 

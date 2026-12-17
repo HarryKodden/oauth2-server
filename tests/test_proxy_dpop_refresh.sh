@@ -8,6 +8,9 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 OAUTH2_SERVER_URL="${OAUTH2_SERVER_URL:-http://localhost:8080}"
 MOCK_PROVIDER_URL="${MOCK_PROVIDER_URL:-http://localhost:9999}"
 API_KEY="${API_KEY:-super-secure-random-api-key-change-in-production-32-chars-minimum}"
@@ -70,9 +73,10 @@ echo "✅ Client registered: $CLIENT_ID"
 obtain_auth_code() {
   local state="dpop-rf-state-$(date +%s)-$RANDOM"
   local nonce="dpop-rf-nonce-$(date +%s)-$RANDOM"
-  local encoded_scope
-  encoded_scope=$(echo "$TEST_SCOPE" | sed 's/ /%20/g')
-  local auth_url="${OAUTH2_SERVER_URL}/authorize?client_id=${CLIENT_ID}&redirect_uri=${TEST_REDIRECT_URI}&response_type=code&scope=${encoded_scope}&state=${state}&nonce=${nonce}&dpop_jkt=${EXPECTED_JKT}"
+  local body="response_type=code&redirect_uri=$(oauth_urlencode "$TEST_REDIRECT_URI")&scope=$(oauth_urlencode "$TEST_SCOPE")&state=$(oauth_urlencode "$state")&nonce=$(oauth_urlencode "$nonce")&dpop_jkt=$(oauth_urlencode "$EXPECTED_JKT")"
+  local request_uri auth_url
+  request_uri=$(oauth_par_push "$OAUTH2_SERVER_URL" "$CLIENT_ID" "$CLIENT_SECRET" "$body") || return 1
+  auth_url=$(oauth_authorize_url "$OAUTH2_SERVER_URL" "$CLIENT_ID" "$request_uri")
   local out
   out=$(timeout 15 curl -s -L --connect-timeout 3 --max-time 5 \
     -w "FINAL_URL:%{url_effective}\n" \

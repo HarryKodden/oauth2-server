@@ -5,6 +5,9 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 # Configuration
 SERVER_URL="${OAUTH2_SERVER_URL:-http://localhost:8080}"
 MOCK_PROVIDER_PORT=9999
@@ -100,8 +103,10 @@ CODE_VERIFIER=$(openssl rand -hex 32 | head -c 43)
 CODE_CHALLENGE=$(echo -n "$CODE_VERIFIER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
 STATE=$(openssl rand -hex 16)
 
-# Build authorization URL
-AUTH_URL="$SERVER_URL/authorize?response_type=code&client_id=$FRONTEND_CLIENT_ID&redirect_uri=$SERVER_URL/callback&scope=openid%20profile%20email%20offline_access&state=$STATE&code_challenge=$CODE_CHALLENGE&code_challenge_method=S256"
+# Push authorization parameters (including PKCE), then authorize with request_uri only.
+PAR_BODY="response_type=code&redirect_uri=$(oauth_urlencode "$SERVER_URL/callback")&scope=$(oauth_urlencode "openid profile email offline_access")&state=$(oauth_urlencode "$STATE")&code_challenge=$(oauth_urlencode "$CODE_CHALLENGE")&code_challenge_method=S256"
+REQUEST_URI=$(oauth_par_push "$SERVER_URL" "$FRONTEND_CLIENT_ID" "$FRONTEND_CLIENT_SECRET" "$PAR_BODY") || exit 1
+AUTH_URL=$(oauth_authorize_url "$SERVER_URL" "$FRONTEND_CLIENT_ID" "$REQUEST_URI")
 
 echo "🔗 Authorization URL: $AUTH_URL"
 

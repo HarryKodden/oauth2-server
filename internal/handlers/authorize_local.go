@@ -134,8 +134,18 @@ func (h *AuthorizeHandler) mergeAuthorizePAR(ctx context.Context, w http.Respons
 		r.Form.Set("client_id", parRequest.ClientID)
 		h.Log.Printf("🔄 [PAR] Set client_id from stored request: %s", parRequest.ClientID)
 	}
+	// Parameters are now on the form. Drop request_uri so fosite does not
+	// treat this as its own PAR session (that store is not used here).
+	dropConsumedRequestURI(r)
 	h.deleteUsedPARRequest(ctx, r, requestURI)
 	return true
+}
+
+// dropConsumedRequestURI removes a PAR request_uri after its parameters have
+// been copied onto the form.
+func dropConsumedRequestURI(r *http.Request) {
+	r.Form.Del("request_uri")
+	r.PostForm.Del("request_uri")
 }
 
 func (h *AuthorizeHandler) mergePARParameters(r *http.Request, parameters map[string]string) {

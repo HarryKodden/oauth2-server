@@ -1,5 +1,9 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/oauth_test_helpers.sh
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 # Test configuration - use environment variables with defaults
 TEST_USERNAME="${TEST_USERNAME:-john.doe}"
 TEST_PASSWORD="${TEST_PASSWORD:-password123}"
@@ -101,10 +105,12 @@ perform_auth_flow() {
     generate_pkce >&2
     generate_state >&2
 
-    # Build authorization URL
-    local auth_url="$BASE_URL/authorize?response_type=code&client_id=$client_id&redirect_uri=${BASE_URL}/callback&state=$STATE"
-    auth_url="$auth_url&scope=$(echo "$TEST_SCOPE" | sed 's/ /%20/g')"
-    auth_url="$auth_url&code_challenge=$CODE_CHALLENGE&code_challenge_method=S256"
+    # Push authorization params, then load the login form with request_uri only.
+    local oauth_params="response_type=code&client_id=$client_id&redirect_uri=$(oauth_urlencode "${BASE_URL}/callback")&state=$STATE&scope=$(oauth_urlencode "$TEST_SCOPE")&code_challenge=$CODE_CHALLENGE&code_challenge_method=S256"
+    local request_uri
+    request_uri=$(oauth_par_push "$BASE_URL" "$client_id" "$client_secret" "$oauth_params") || return 1
+    local auth_url
+    auth_url=$(oauth_authorize_url "$BASE_URL" "$client_id" "$request_uri")
 
     echo "🔗 Authorization URL: $auth_url" >&2
 
@@ -122,10 +128,10 @@ perform_auth_flow() {
 
         # Submit login credentials
         echo "🔐 Submitting login credentials..." >&2
-        local login_response=$(curl -s -i -X POST "$BASE_URL/authorize?$(echo "$auth_url" | cut -d'?' -f2)" \
+        local login_response=$(curl -s -i -X POST "$BASE_URL/authorize" \
             -H "Content-Type: application/x-www-form-urlencoded" \
             -H "Cookie: $cookies" \
-            -d "username=$TEST_USERNAME&password=$TEST_PASSWORD")
+            -d "username=$TEST_USERNAME&password=$TEST_PASSWORD&$oauth_params")
 
         # Check for redirect with authorization code
         local location_header=$(echo "$login_response" | grep -i "location:" | cut -d' ' -f2- | tr -d '\r\n')

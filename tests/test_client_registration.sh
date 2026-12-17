@@ -1,5 +1,9 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/oauth_test_helpers.sh
+source "$SCRIPT_DIR/lib/oauth_test_helpers.sh"
+
 # Test Dynamic Client Registration (RFC 7591)
 # This script tests the OAuth2 dynamic client registration endpoint
 
@@ -201,9 +205,20 @@ test_auth_code_flow() {
 
     # URL encode the scope parameter
     local encoded_scope=$(url_encode "$scope")
+    local encoded_redirect
+    encoded_redirect=$(oauth_urlencode "${BASE_URL}/callback")
 
-    # Build authorization URL
-    local auth_url="$BASE_URL/authorize?response_type=code&client_id=$client_id&redirect_uri=${BASE_URL}/callback&state=$state&scope=$encoded_scope&code_challenge=$code_challenge&code_challenge_method=S256"
+    local par_secret="$client_secret"
+    if [ "$is_public" = "true" ]; then
+        par_secret=""
+    fi
+
+    # Original OAuth params are reused on login. request_uri is only for the GET.
+    local oauth_params="response_type=code&client_id=$client_id&redirect_uri=${encoded_redirect}&state=$state&scope=$encoded_scope&code_challenge=$code_challenge&code_challenge_method=S256"
+    local request_uri
+    request_uri=$(oauth_par_push "$BASE_URL" "$client_id" "$par_secret" "$oauth_params") || return 1
+    local auth_url
+    auth_url=$(oauth_authorize_url "$BASE_URL" "$client_id" "$request_uri")
 
     echo "🔗 Authorization URL: $auth_url" >&2
 
@@ -229,10 +244,10 @@ test_auth_code_flow() {
 
         # Submit login credentials
         echo "🔐 Submitting login credentials..." >&2
-        local login_response=$(curl -s -i -X POST "$BASE_URL/authorize?$(echo "$auth_url" | cut -d'?' -f2)" \
+        local login_response=$(curl -s -i -X POST "$BASE_URL/authorize" \
             -H "Content-Type: application/x-www-form-urlencoded" \
             -H "Cookie: $cookies" \
-            -d "username=$TEST_USERNAME&password=$TEST_PASSWORD")
+            -d "username=$TEST_USERNAME&password=$TEST_PASSWORD&$oauth_params")
 
         # Check for redirect with authorization code
         local location_header=$(echo "$login_response" | grep -i "location:" | cut -d' ' -f2- | tr -d '\r\n')
