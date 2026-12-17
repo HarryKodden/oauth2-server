@@ -107,8 +107,13 @@ if [ -z "$REQUEST_URI" ]; then
     exit 1
 fi
 
-if [ "$EXPIRES_IN" != "600" ]; then
-    echo "❌ Invalid expires_in: expected 600, got $EXPIRES_IN"
+# FAPI2-SP-FINAL §5.3.2.2-12: expires_in must be < 600 seconds.
+if [ -z "$EXPIRES_IN" ] || [ "$EXPIRES_IN" -ge 600 ]; then
+    echo "❌ Invalid expires_in: expected < 600 (FAPI2), got $EXPIRES_IN"
+    exit 1
+fi
+if [ "$EXPIRES_IN" -le 0 ]; then
+    echo "❌ Invalid expires_in: expected positive lifetime, got $EXPIRES_IN"
     exit 1
 fi
 
