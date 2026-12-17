@@ -165,16 +165,25 @@ func RequireDPoPForBoundToken(r *http.Request, baseURL string, verifier *dpop.Ve
 
 // ExtractAuthorizeDPoPJKT resolves a DPoP key thumbprint for authorization/PAR binding
 // from either the dpop_jkt parameter or a DPoP proof header (RFC 9449 §10 / §10.1).
+// When both are present they must match.
 func ExtractAuthorizeDPoPJKT(r *http.Request) (string, error) {
-	if jkt := strings.TrimSpace(r.FormValue("dpop_jkt")); jkt != "" {
-		return jkt, nil
-	}
-	if jkt := strings.TrimSpace(r.URL.Query().Get("dpop_jkt")); jkt != "" {
-		return jkt, nil
+	paramJKT := strings.TrimSpace(r.FormValue("dpop_jkt"))
+	if paramJKT == "" {
+		paramJKT = strings.TrimSpace(r.URL.Query().Get("dpop_jkt"))
 	}
 	proof := r.Header.Get(dpop.HeaderName)
 	if proof == "" {
-		return "", nil
+		return paramJKT, nil
 	}
-	return dpop.ExtractJKTFromProof(proof)
+	proofJKT, err := dpop.ExtractJKTFromProof(proof)
+	if err != nil {
+		return "", err
+	}
+	if paramJKT != "" && paramJKT != proofJKT {
+		return "", fmt.Errorf("%w: dpop_jkt does not match DPoP proof", dpop.ErrJKTMismatch)
+	}
+	if paramJKT != "" {
+		return paramJKT, nil
+	}
+	return proofJKT, nil
 }

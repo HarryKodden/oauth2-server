@@ -46,6 +46,11 @@ func (h *TokenHandler) handleProxyAuthorizationCode(w http.ResponseWriter, r *ht
 	h.Log.Debugf("🔄 [PROXY-AUTH-CODE] Upstream response status: %d", resp.StatusCode)
 	if resp.StatusCode != http.StatusOK {
 		h.Log.Errorf("❌ [PROXY-AUTH-CODE] Upstream token request failed with status: %d", resp.StatusCode)
+		ct := resp.Header.Get("Content-Type")
+		if ct == "" {
+			ct = "application/json;charset=UTF-8"
+		}
+		w.Header().Set("Content-Type", ct)
 		w.WriteHeader(resp.StatusCode)
 		w.Write(respBody)
 		return

@@ -347,9 +347,18 @@ func HTTPURI(baseURL, path string) string {
 	return baseURL + path
 }
 
-// HTTPURIFromRequest builds htu from the request as received (scheme + host + path),
-// without query or fragment, per RFC 9449 Section 4.2.
+// HTTPURIFromRequest builds htu without query or fragment (RFC 9449 §4.2).
+// When baseURL is set (public issuer / token endpoint base), it is preferred so
+// proofs that use the discovered https URL still verify behind TLS-terminating
+// proxies that present the request as plain http.
 func HTTPURIFromRequest(baseURL string, r *http.Request) string {
+	path := r.URL.Path
+	if path == "" {
+		path = "/"
+	}
+	if strings.TrimSpace(baseURL) != "" {
+		return HTTPURI(baseURL, path)
+	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
@@ -360,14 +369,6 @@ func HTTPURIFromRequest(baseURL string, r *http.Request) string {
 	host := r.Host
 	if host == "" {
 		host = r.URL.Host
-	}
-	// Fall back to configured base URL host if request host is empty
-	if host == "" && baseURL != "" {
-		return HTTPURI(baseURL, r.URL.Path)
-	}
-	path := r.URL.Path
-	if path == "" {
-		path = "/"
 	}
 	return scheme + "://" + host + path
 }

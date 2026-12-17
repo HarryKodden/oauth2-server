@@ -795,10 +795,12 @@ func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r
 		}
 	}
 
+	// FAPI2-SP-FINAL §5.3.2.2-12: expires_in must be < 600 seconds.
+	const parLifetime = 90 * time.Second
 	parRequest := &types.PARRequest{
 		RequestURI: requestURI,
 		ClientID:   clientID,
-		ExpiresAt:  time.Now().Add(10 * time.Minute),
+		ExpiresAt:  time.Now().Add(parLifetime),
 		Parameters: parameters,
 	}
 
@@ -816,7 +818,7 @@ func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r
 	w.WriteHeader(http.StatusCreated) // RFC 9126 §2.2
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"request_uri": requestURI,
-		"expires_in":  600,
+		"expires_in":  int(parLifetime.Seconds()),
 	})
 }
 

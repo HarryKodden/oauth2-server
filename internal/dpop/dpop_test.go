@@ -147,6 +147,17 @@ func TestVerifyHeaderAndHTTPURI(t *testing.T) {
 	}
 }
 
+func TestHTTPURIFromRequestPrefersPublicBaseURL(t *testing.T) {
+	// Behind TLS termination the Go server often sees plain http; clients use https.
+	req := httptest.NewRequest(http.MethodPost, "http://oauth2-server.example/token", nil)
+	req.Host = "oauth2-server.example"
+	got := HTTPURIFromRequest("https://oauth2-server.example", req)
+	want := "https://oauth2-server.example/token"
+	if got != want {
+		t.Fatalf("HTTPURIFromRequest = %q, want %q", got, want)
+	}
+}
+
 func TestParseAuthorization(t *testing.T) {
 	scheme, token, ok := ParseAuthorization("DPoP abc.def.ghi")
 	if !ok || scheme != "DPoP" || token != "abc.def.ghi" {
