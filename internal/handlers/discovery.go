@@ -228,7 +228,7 @@ func localDiscoveryMetadata(baseURL string) map[string]interface{} {
 			"public", "pairwise",
 		},
 		"id_token_signing_alg_values_supported": []string{
-			"RS256", "HS256",
+			"PS256", "ES256", "RS256",
 		},
 		"id_token_encryption_alg_values_supported": []string{
 			"RSA1_5", "RSA-OAEP", "A128KW", "A192KW", "A256KW",
@@ -238,7 +238,7 @@ func localDiscoveryMetadata(baseURL string) map[string]interface{} {
 			"A128GCM", "A192GCM", "A256GCM",
 		},
 		"userinfo_signing_alg_values_supported": []string{
-			"RS256", "HS256",
+			"PS256", "ES256", "RS256",
 		},
 		"request_object_signing_alg_values_supported": []string{
 			"RS256", "HS256",

@@ -65,6 +65,10 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.enforcePushedAuthorizationRequired(w, r) {
+		return
+	}
+
 	h.Log.Printf("🔍 IsProxyMode: %t, ProviderURL: %s", h.Configuration.IsProxyMode(), h.Configuration.UpstreamProvider.ProviderURL)
 	if h.Configuration.IsProxyMode() {
 		h.Log.Printf("🔄 [AUTH-HANDLER] Proxy mode detected, calling handleProxyAuthorize")
@@ -74,6 +78,47 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.Log.Printf("🏠 [AUTH-HANDLER] Local mode, proceeding with regular authorization")
 	h.serveLocalAuthorize(w, r)
+}
+
+// enforcePushedAuthorizationRequired rejects front-channel authorize requests that
+// omit request_uri when require_pushed_authorization_requests is advertised.
+// Login/consent form continuations (username/password/consent) are allowed through.
+func (h *AuthorizeHandler) enforcePushedAuthorizationRequired(w http.ResponseWriter, r *http.Request) bool {
+	_ = r.ParseForm()
+	if r.Form.Get("request_uri") != "" {
+		return true
+	}
+	if r.Form.Get("username") != "" || r.Form.Get("password") != "" ||
+		r.Form.Get("consent") != "" || r.Form.Get("action") != "" {
+		return true
+	}
+	clientID := r.Form.Get("client_id")
+	if clientID == "" {
+		return true // not an OAuth authorize request
+	}
+
+	h.Log.Warnf("⚠️ [AUTH-HANDLER] Rejecting authorize without request_uri (PAR required) client_id=%s", clientID)
+	redirectURI := r.Form.Get("redirect_uri")
+	state := r.Form.Get("state")
+	if redirectURI != "" {
+		sep := "?"
+		if strings.Contains(redirectURI, "?") {
+			sep = "&"
+		}
+		loc := redirectURI + sep + "error=invalid_request&error_description=" +
+			url.QueryEscape("Pushed Authorization Request required; use request_uri")
+		if state != "" {
+			loc += "&state=" + url.QueryEscape(state)
+		}
+		issuer := strings.TrimRight(h.Configuration.PublicBaseURL, "/")
+		if issuer != "" {
+			loc += "&iss=" + url.QueryEscape(issuer)
+		}
+		http.Redirect(w, r, loc, http.StatusFound)
+		return false
+	}
+	http.Error(w, "invalid_request: Pushed Authorization Request required", http.StatusBadRequest)
+	return false
 }
 
 // ServePAR handles RFC 9126 Pushed Authorization Requests at /par.
@@ -759,10 +804,22 @@ func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r
 // authenticatePARClient verifies client authentication (RFC 9126 §2) and returns the client_id.
 func (h *AuthorizeHandler) authenticatePARClient(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if h.ClientAuth != nil {
-		client, err := h.ClientAuth(r.Context(), r, r.Form)
+		form := r.PostForm
+		if len(form) == 0 {
+			form = r.Form
+		}
+		client, err := h.ClientAuth(r.Context(), r, form)
 		if err != nil {
 			h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Client authentication failed: %v", err)
-			writePARError(w, http.StatusUnauthorized, "invalid_client", "Client authentication failed")
+			desc := "Client authentication failed"
+			if rfcErr := fosite.ErrorToRFC6749Error(err); rfcErr != nil {
+				if rfcErr.HintField != "" {
+					desc = rfcErr.HintField
+				} else if rfcErr.DescriptionField != "" {
+					desc = rfcErr.DescriptionField
+				}
+			}
+			writePARError(w, http.StatusUnauthorized, "invalid_client", desc)
 			return "", false
 		}
 		return client.GetID(), true

@@ -491,21 +491,22 @@ func (s *SQLiteStore) DeletePKCERequestSession(ctx context.Context, code string)
 }
 
 // Client Assertion JWT methods
+// ClientAssertionJWTValid implements fosite.ClientAssertionJWTValidity: return nil when
+// the jti has not been used yet (or its blacklist entry expired); return ErrJTIKnown when
+// it is still blacklisted. (Previously inverted — unused JTIs were rejected.)
 func (s *SQLiteStore) ClientAssertionJWTValid(ctx context.Context, jti string) error {
 	var expiresAt time.Time
 	err := s.db.QueryRow("SELECT expires_at FROM client_assertion_jwt WHERE jti = ?", jti).Scan(&expiresAt)
 	if err == sql.ErrNoRows {
-		return fosite.ErrInvalidRequest
+		return nil
 	}
 	if err != nil {
 		return err
 	}
-
 	if time.Now().After(expiresAt) {
-		return fosite.ErrInvalidRequest
+		return nil
 	}
-
-	return nil
+	return fosite.ErrJTIKnown
 }
 
 func (s *SQLiteStore) SetClientAssertionJWT(ctx context.Context, jti string, exp time.Time) error {
