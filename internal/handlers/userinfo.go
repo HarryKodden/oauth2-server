@@ -426,13 +426,10 @@ func (h *UserInfoHandler) writeProxyUserinfoResponse(w http.ResponseWriter, resp
 		}
 		return
 	}
-	userinfo["proxy_processed"] = true
-	userinfo["proxy_server"] = "oauth2-server"
-	userinfo["proxy_timestamp"] = time.Now().UTC().Format(time.RFC3339)
+	// Do not inject proxy_* claims — FAPI/OIDC claims tests treat unknown names as a WARNING.
 	if issuerState != "" {
 		h.Log.Printf("ℹ️ [PROXY] issuer_state available but moved to introspection endpoint: %s", issuerState)
 	}
-	h.Log.Printf("✅ [PROXY] Added proxy claims to userinfo response")
 	modifiedRespBody, err := json.Marshal(userinfo)
 	if err != nil {
 		h.Log.Errorf("❌ [PROXY] Failed to encode modified userinfo response: %v", err)

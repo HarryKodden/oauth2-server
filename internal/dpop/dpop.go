@@ -32,6 +32,7 @@ const (
 var (
 	ErrMissingProof   = errors.New("dpop: missing DPoP proof")
 	ErrInvalidProof   = errors.New("dpop: invalid DPoP proof")
+	ErrMultipleProofs = errors.New("dpop: multiple DPoP header values")
 	ErrReplay         = errors.New("dpop: proof replay detected")
 	ErrHTMMismatch    = errors.New("dpop: htm claim mismatch")
 	ErrHTUMismatch    = errors.New("dpop: htu claim mismatch")
@@ -45,7 +46,8 @@ var (
 )
 
 // SupportedAlgs are the asymmetric algorithms advertised and accepted for DPoP proofs.
-var SupportedAlgs = []string{"ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"}
+// RS* is omitted: FAPI2-SP-FINAL requires PS256 / ES256 / EdDSA for sender-constrained proofs.
+var SupportedAlgs = []string{"ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA"}
 
 // Proof holds validated claims from a DPoP proof JWT.
 type Proof struct {
@@ -313,8 +315,17 @@ func ExtractJKTFromProof(proofJWT string) (string, error) {
 }
 
 // VerifyHeader extracts and verifies the DPoP header from an HTTP request.
+// Multiple DPoP header fields are rejected (RFC 9449 §4.2 — exactly one proof).
 func (v *Verifier) VerifyHeader(r *http.Request, htu, accessToken string) (*Proof, error) {
-	return v.Verify(r.Header.Get(HeaderName), r.Method, htu, accessToken)
+	values := r.Header.Values(HeaderName)
+	if len(values) > 1 {
+		return nil, ErrMultipleProofs
+	}
+	proof := ""
+	if len(values) == 1 {
+		proof = values[0]
+	}
+	return v.Verify(proof, r.Method, htu, accessToken)
 }
 
 // AccessTokenHash returns the base64url-encoded SHA-256 hash of the access token (RFC 9449 ath).
@@ -436,15 +447,34 @@ func htuEqual(claim, expected string) bool {
 	e.RawQuery, e.Fragment = "", ""
 	c.Path = strings.TrimRight(c.Path, "/")
 	e.Path = strings.TrimRight(e.Path, "/")
-	if c.Path == "" {
-		c.Path = ""
-	}
-	if e.Path == "" {
-		e.Path = ""
-	}
 	return strings.EqualFold(c.Scheme, e.Scheme) &&
-		strings.EqualFold(c.Host, e.Host) &&
+		htuHostEqual(c, e) &&
 		c.Path == e.Path
+}
+
+// htuHostEqual compares hosts with scheme-based port normalization (RFC 3986 §6.2.3):
+// https default port 443 and http default port 80 are insignificant.
+func htuHostEqual(a, b *url.URL) bool {
+	return strings.EqualFold(normalizeHTUHost(a), normalizeHTUHost(b))
+}
+
+func normalizeHTUHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		return host
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if port == "443" {
+			return host
+		}
+	case "http":
+		if port == "80" {
+			return host
+		}
+	}
+	return host + ":" + port
 }
 
 func (v *Verifier) cleanupLoop() {

@@ -171,7 +171,14 @@ func ExtractAuthorizeDPoPJKT(r *http.Request) (string, error) {
 	if paramJKT == "" {
 		paramJKT = strings.TrimSpace(r.URL.Query().Get("dpop_jkt"))
 	}
-	proof := r.Header.Get(dpop.HeaderName)
+	proofs := r.Header.Values(dpop.HeaderName)
+	if len(proofs) > 1 {
+		return "", dpop.ErrMultipleProofs
+	}
+	proof := ""
+	if len(proofs) == 1 {
+		proof = proofs[0]
+	}
 	if proof == "" {
 		return paramJKT, nil
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -147,6 +148,45 @@ func TestVerifyHeaderAndHTTPURI(t *testing.T) {
 	}
 }
 
+func TestVerifyHeaderRejectsMultipleDPoP(t *testing.T) {
+	v := NewVerifier(2 * time.Minute)
+	htu := "https://as.example.com/userinfo"
+	p1, _, _ := newECProof(t, map[string]interface{}{
+		"jti": "m1", "htm": http.MethodGet, "htu": htu, "iat": time.Now().Unix(),
+	})
+	p2, _, _ := newECProof(t, map[string]interface{}{
+		"jti": "m2", "htm": http.MethodGet, "htu": htu, "iat": time.Now().Unix(),
+	})
+	req := httptest.NewRequest(http.MethodGet, htu, nil)
+	req.Header.Add(HeaderName, p1)
+	req.Header.Add(HeaderName, p2)
+	if _, err := v.VerifyHeader(req, htu, ""); err != ErrMultipleProofs {
+		t.Fatalf("expected ErrMultipleProofs, got %v", err)
+	}
+}
+
+func TestHTUEqualDefaultPort(t *testing.T) {
+	if !htuEqual("https://as.example.com:443/userinfo", "https://as.example.com/userinfo") {
+		t.Fatal("expected :443 https default port to match")
+	}
+	if !htuEqual("http://as.example.com:80/userinfo", "http://as.example.com/userinfo") {
+		t.Fatal("expected :80 http default port to match")
+	}
+	if htuEqual("https://as.example.com:8443/userinfo", "https://as.example.com/userinfo") {
+		t.Fatal("non-default port must not match")
+	}
+}
+
+func TestRS256Rejected(t *testing.T) {
+	for _, a := range SupportedAlgs {
+		if strings.EqualFold(a, "RS256") {
+			t.Fatal("RS256 must not be in SupportedAlgs for FAPI2")
+		}
+	}
+	if isSupportedAlg("RS256") {
+		t.Fatal("RS256 must be unsupported")
+	}
+}
 func TestHTTPURIFromRequestPrefersPublicBaseURL(t *testing.T) {
 	// Behind TLS termination the Go server often sees plain http; clients use https.
 	req := httptest.NewRequest(http.MethodPost, "http://oauth2-server.example/token", nil)

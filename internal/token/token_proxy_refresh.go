@@ -22,7 +22,7 @@ func (h *TokenHandler) handleProxyRefreshToken(w http.ResponseWriter, r *http.Re
 	proxyRefreshToken := r.Form.Get("refresh_token")
 	if proxyRefreshToken == "" {
 		h.Log.Errorf("❌ [PROXY-REFRESH] No refresh token provided")
-		http.Error(w, "refresh_token required", http.StatusBadRequest)
+		writeTokenJSONError(w, http.StatusBadRequest, "invalid_request", "refresh_token required")
 		return
 	}
 	h.Log.Debugf("🔍 [PROXY-REFRESH] Received proxy refresh token: %s", proxyRefreshToken[:20])
@@ -42,7 +42,7 @@ func (h *TokenHandler) handleProxyRefreshToken(w http.ResponseWriter, r *http.Re
 	upstreamTokens := h.resolveRefreshUpstreamTokens(ctx, refreshSession, proxyRefreshToken, refreshSignature, proxyRefreshTokenSigPart)
 	if upstreamTokens == nil {
 		h.Log.Errorf("❌ [PROXY-REFRESH] No upstream tokens in session; token=%s signature=%s map_size=%d", proxyRefreshToken, refreshSignature, lenValue(h.AccessTokenToIssuerStateMap))
-		http.Error(w, "invalid refresh token", http.StatusBadRequest)
+		writeTokenJSONError(w, http.StatusBadRequest, "invalid_grant", "invalid refresh token")
 		return
 	}
 
@@ -50,14 +50,14 @@ func (h *TokenHandler) handleProxyRefreshToken(w http.ResponseWriter, r *http.Re
 	fositeClient, err := h.Storage.GetClient(ctx, clientID)
 	if err != nil {
 		h.Log.Errorf("❌ [PROXY-REFRESH] Failed to get client %s: %v", clientID, err)
-		http.Error(w, "client not found", http.StatusBadRequest)
+		writeTokenJSONError(w, http.StatusBadRequest, "invalid_client", "client not found")
 		return
 	}
 
 	upstreamRefreshToken, _ := upstreamTokens["refresh_token"].(string)
 	if upstreamRefreshToken == "" {
 		h.Log.Infof("ℹ️ [PROXY-REFRESH] No upstream refresh token; performing local proxy refresh without upstream call")
-		h.createProxyTokensForRefresh(w, r, upstreamTokens, clientID, fositeClient, refreshSession.GetSession())
+		h.createProxyTokensForRefresh(w, r, upstreamTokens, clientID, fositeClient, refreshSession.GetSession(), proxyRefreshToken)
 		return
 	}
 	h.Log.Debugf("✅ [PROXY-REFRESH] Found upstream refresh token: %s", upstreamRefreshToken[:20])
@@ -66,7 +66,7 @@ func (h *TokenHandler) handleProxyRefreshToken(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	h.createProxyTokensForRefresh(w, r, upstreamTokenResp, clientID, fositeClient, refreshSession.GetSession())
+	h.createProxyTokensForRefresh(w, r, upstreamTokenResp, clientID, fositeClient, refreshSession.GetSession(), proxyRefreshToken)
 }
 
 func (h *TokenHandler) loadProxyRefreshSession(ctx context.Context, w http.ResponseWriter, proxyRefreshToken string) (fosite.Requester, string, string, bool) {
@@ -75,7 +75,7 @@ func (h *TokenHandler) loadProxyRefreshSession(ctx context.Context, w http.Respo
 	})
 	if !ok {
 		h.Log.Errorf("❌ [PROXY-REFRESH] RefreshTokenStrategy does NOT implement RefreshTokenSignature interface, type: %T", h.RefreshTokenStrategy)
-		http.Error(w, "server error", http.StatusInternalServerError)
+		writeTokenJSONError(w, http.StatusInternalServerError, "server_error", "server error")
 		return nil, "", "", false
 	}
 	refreshSignature := refreshStrategy.RefreshTokenSignature(ctx, proxyRefreshToken)
@@ -91,7 +91,7 @@ func (h *TokenHandler) loadProxyRefreshSession(ctx context.Context, w http.Respo
 		h.Log.Errorf("❌ [PROXY-REFRESH] Refresh token: %s", proxyRefreshToken)
 		h.Log.Errorf("❌ [PROXY-REFRESH] Computed signature: %s", refreshSignature)
 		h.Log.Errorf("❌ [PROXY-REFRESH] Checking if storage has any refresh tokens...")
-		http.Error(w, "invalid refresh token", http.StatusBadRequest)
+		writeTokenJSONError(w, http.StatusBadRequest, "invalid_grant", "invalid refresh token")
 		return nil, "", "", false
 	}
 	h.Log.Debugf("✅ [PROXY-REFRESH] Found refresh token session")
@@ -240,14 +240,13 @@ func (h *TokenHandler) callUpstreamRefresh(w http.ResponseWriter, upstreamURL, u
 	h.Log.Infof("📥 [PROXY-REFRESH] Upstream refresh response status: %d", resp.StatusCode)
 	if resp.StatusCode != http.StatusOK {
 		h.Log.Errorf("❌ [PROXY-REFRESH] Upstream refresh failed with status %d: %s", resp.StatusCode, string(respBody))
-		w.WriteHeader(resp.StatusCode)
-		w.Write(respBody)
+		h.writeUpstreamRefreshJSONError(w, resp.StatusCode, respBody)
 		return nil, false
 	}
 	var upstreamTokenResp map[string]interface{}
 	if err := json.Unmarshal(respBody, &upstreamTokenResp); err != nil {
 		h.Log.Errorf("❌ [PROXY-REFRESH] Failed to parse upstream response: %v", err)
-		http.Error(w, "failed to parse upstream response", http.StatusInternalServerError)
+		writeTokenJSONError(w, http.StatusBadGateway, "server_error", "failed to parse upstream response")
 		return nil, false
 	}
 	if rt, _ := upstreamTokenResp["refresh_token"].(string); rt == "" {
@@ -268,13 +267,14 @@ func lenValue(m *map[string]string) int {
 	return len(*m)
 }
 
-// createProxyTokensForRefresh creates proxy tokens for refresh token flow
-func (h *TokenHandler) createProxyTokensForRefresh(w http.ResponseWriter, r *http.Request, upstreamTokenResp map[string]interface{}, clientID string, client fosite.Client, priorSession fosite.Session) {
+// createProxyTokensForRefresh creates proxy tokens for refresh token flow.
+// presentedRefreshToken is reused as the response refresh_token (FAPI2-SP-FINAL §5.3.2.1-9: no rotation).
+func (h *TokenHandler) createProxyTokensForRefresh(w http.ResponseWriter, r *http.Request, upstreamTokenResp map[string]interface{}, clientID string, client fosite.Client, priorSession fosite.Session, presentedRefreshToken string) {
 	ctx := r.Context()
 	upstreamAccessToken, _ := upstreamTokenResp["access_token"].(string)
 	if upstreamAccessToken == "" {
 		h.Log.Errorf("❌ [PROXY-REFRESH] No access token in upstream response")
-		http.Error(w, "no access token in upstream response", http.StatusBadGateway)
+		writeTokenJSONError(w, http.StatusBadGateway, "server_error", "no access token in upstream response")
 		return
 	}
 	h.Log.Infof("✅ [PROXY-REFRESH] Successfully received upstream access token (length: %d)", len(upstreamAccessToken))
@@ -299,26 +299,52 @@ func (h *TokenHandler) createProxyTokensForRefresh(w http.ResponseWriter, r *htt
 	accessResponse, err := h.OAuth2Provider.NewAccessResponse(ctx, accessRequest)
 	if err != nil {
 		h.Log.Errorf("❌ [PROXY-REFRESH] Failed to create proxy access response: %v", err)
-		http.Error(w, "failed to create proxy access response", http.StatusInternalServerError)
+		writeTokenJSONError(w, http.StatusInternalServerError, "server_error", "failed to create proxy access response")
 		return
 	}
 	accessToken := accessResponse.GetAccessToken()
 	if accessToken == "" {
 		h.Log.Errorf("❌ [PROXY-REFRESH] Failed to extract proxy access token from response")
-		http.Error(w, "failed to extract access token", http.StatusInternalServerError)
+		writeTokenJSONError(w, http.StatusInternalServerError, "server_error", "failed to extract access token")
 		return
 	}
 	h.Log.Printf("✅ [PROXY-REFRESH] Generated proxy access token: %s", accessToken[:20])
 
-	refreshToken, ok := h.ensureProxyRefreshToken(ctx, w, accessRequest, accessResponse, accessToken, issueRefreshToken)
-	if !ok {
-		return
+	// FAPI2-SP-FINAL §5.3.2.1-9: do not rotate refresh tokens — reuse the presented one so
+	// a subsequent "previous token" refresh still succeeds.
+	refreshToken := presentedRefreshToken
+	if refreshToken == "" {
+		var ok bool
+		refreshToken, ok = h.ensureProxyRefreshToken(ctx, w, accessRequest, accessResponse, accessToken, issueRefreshToken)
+		if !ok {
+			return
+		}
+	} else {
+		h.Log.Infof("✅ [PROXY-REFRESH] Reusing presented refresh token (no rotation)")
+		h.storeProxyRefreshSessionIfPossible(ctx, accessRequest, accessToken, refreshToken, "PROXY-REFRESH")
 	}
 
 	mappingJSON := h.persistInMemoryRefreshTokenMapping(clientID, upstreamTokens, accessToken, refreshToken)
 	h.writeProxyRefreshJSON(w, upstreamTokenResp, accessToken, refreshToken, dpopJKT)
 	h.persistRefreshUpstreamMappings(ctx, upstreamTokens, accessToken, refreshToken, mappingJSON)
 	h.Log.Infof("✅ [PROXY-REFRESH] Successfully created proxy tokens for client %s", clientID)
+}
+
+func (h *TokenHandler) writeUpstreamRefreshJSONError(w http.ResponseWriter, status int, respBody []byte) {
+	var errBody map[string]interface{}
+	if err := json.Unmarshal(respBody, &errBody); err == nil {
+		code, _ := errBody["error"].(string)
+		if code == "" {
+			code = "invalid_grant"
+		}
+		desc, _ := errBody["error_description"].(string)
+		if desc == "" {
+			desc = "upstream refresh failed"
+		}
+		writeTokenJSONError(w, status, code, desc)
+		return
+	}
+	writeTokenJSONError(w, http.StatusBadGateway, "server_error", "upstream refresh failed")
 }
 
 func (h *TokenHandler) newProxyRefreshSession(clientID string, _ fosite.Session, upstreamTokenResp map[string]interface{}, upstreamAccessToken string) (*openid.DefaultSession, map[string]interface{}) {
@@ -374,13 +400,13 @@ func (h *TokenHandler) ensureProxyRefreshToken(ctx context.Context, w http.Respo
 	rts, ok := h.RefreshTokenStrategy.(oauth2.RefreshTokenStrategy)
 	if !ok {
 		h.Log.Errorf("❌ [PROXY-REFRESH] RefreshTokenStrategy does not implement oauth2.RefreshTokenStrategy")
-		http.Error(w, "invalid refresh token strategy", http.StatusInternalServerError)
+		writeTokenJSONError(w, http.StatusInternalServerError, "server_error", "invalid refresh token strategy")
 		return "", false
 	}
 	rt, _, err := rts.GenerateRefreshToken(ctx, accessRequest)
 	if err != nil {
 		h.Log.Errorf("❌ [PROXY-REFRESH] Failed to generate refresh token: %v", err)
-		http.Error(w, "failed to generate refresh token", http.StatusInternalServerError)
+		writeTokenJSONError(w, http.StatusInternalServerError, "server_error", "failed to generate refresh token")
 		return "", false
 	}
 	refreshToken = rt
