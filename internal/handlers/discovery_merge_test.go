@@ -14,7 +14,9 @@ func TestMergeUpstreamKeepsPrivateKeyJWT(t *testing.T) {
 			"client_secret_post",
 			"none",
 		},
-		"code_challenge_methods_supported": []interface{}{"plain", "S256"},
+		"code_challenge_methods_supported":        []interface{}{"plain", "S256"},
+		"id_token_signing_alg_values_supported":  []interface{}{"RS256"},
+		"userinfo_signing_alg_values_supported":  []interface{}{"RS256"},
 	}
 
 	mergeUpstreamDiscoveryMetadata(local, upstream)
@@ -31,6 +33,13 @@ func TestMergeUpstreamKeepsPrivateKeyJWT(t *testing.T) {
 	pkce := asStringSlice(local["code_challenge_methods_supported"])
 	if len(pkce) != 1 || pkce[0] != "S256" {
 		t.Fatalf("expected S256-only PKCE (not overwritten by upstream), got %#v", pkce)
+	}
+
+	idAlgs := asStringSlice(local["id_token_signing_alg_values_supported"])
+	for _, want := range []string{"PS256", "ES256", "RS256"} {
+		if !contains(idAlgs, want) {
+			t.Fatalf("expected %s in id_token_signing_alg_values_supported, got %#v", want, idAlgs)
+		}
 	}
 
 	if local["pushed_authorization_request_endpoint"] != "https://as.example/par" {

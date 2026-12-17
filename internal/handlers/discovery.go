@@ -81,10 +81,9 @@ func mergeUpstreamDiscoveryMetadata(wellKnown, upstream map[string]interface{}) 
 		"response_types_supported",
 		// code_challenge_methods_supported: keep local (S256) — do not overwrite with upstream
 		"subject_types_supported",
-		"id_token_signing_alg_values_supported",
+		// id_token / userinfo signing algs: union below (must keep PS256/ES256 for FAPI2)
 		"id_token_encryption_alg_values_supported",
 		"id_token_encryption_enc_values_supported",
-		"userinfo_signing_alg_values_supported",
 		"response_modes_supported",
 		// token_endpoint_auth_methods_supported: union below (must keep private_key_jwt)
 		"acr_values_supported",
@@ -99,6 +98,8 @@ func mergeUpstreamDiscoveryMetadata(wellKnown, upstream map[string]interface{}) 
 	mergeStringSliceUnion(wellKnown, upstream, "token_endpoint_auth_methods_supported")
 	mergeStringSliceUnion(wellKnown, upstream, "token_endpoint_auth_signing_alg_values_supported")
 	mergeStringSliceUnion(wellKnown, upstream, "introspection_endpoint_auth_signing_alg_values_supported")
+	mergeStringSliceUnion(wellKnown, upstream, "id_token_signing_alg_values_supported")
+	mergeStringSliceUnion(wellKnown, upstream, "userinfo_signing_alg_values_supported")
 	mergeUpstreamGrantTypes(wellKnown, upstream)
 }
 
