@@ -151,7 +151,7 @@ func (h *TokenHandler) prepareProxyAuthCodeMint(ctx context.Context, r *http.Req
 	client, err := h.Storage.GetClient(ctx, clientID)
 	if err != nil {
 		h.Log.Errorf("❌ [PROXY-AUTH-CODE] Failed to get client %s: %v", clientID, err)
-		http.Error(w, "client not found", http.StatusBadRequest)
+		writeTokenJSONError(w, http.StatusBadRequest, "invalid_client", "client not found")
 		return nil, nil, "", nil, false
 	}
 	h.Log.Debugf("✅ [PROXY-AUTH-CODE] Found client: %s (public: %t)", client.GetID(), client.IsPublic())

@@ -262,6 +262,12 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 	redirectURI := q.Get("redirect_uri")
 	h.Log.Printf("🔍 [PROXY-AUTH] ClientID: %s, RedirectURI: %s", clientID, redirectURI)
 
+	if strings.TrimSpace(redirectURI) == "" {
+		h.Log.Warnf("⚠️ [PROXY-AUTH] redirect_uri missing after PAR merge (client_id=%s)", clientID)
+		http.Error(w, "invalid_request: redirect_uri is missing from the request", http.StatusBadRequest)
+		return
+	}
+
 	client, customClient, ok := h.proxyAuthorizeClient(w, r, clientID)
 	if !ok {
 		return
@@ -749,6 +755,13 @@ func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r
 
 	clientID, ok := h.authenticatePARClient(w, r)
 	if !ok {
+		return
+	}
+
+	// FAPI2-SP-FINAL §5.3.2.2-6: redirect_uri is required in pushed authorization requests.
+	if strings.TrimSpace(r.Form.Get("redirect_uri")) == "" {
+		h.Log.Warnf("⚠️ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Rejecting PAR without redirect_uri (client_id=%s)", clientID)
+		writePARError(w, http.StatusBadRequest, "invalid_request", "redirect_uri is missing from the request")
 		return
 	}
 

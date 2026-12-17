@@ -23,10 +23,21 @@ func (h *TokenHandler) upstreamProviderCredentials() (upstreamURL, clientID, cli
 func (h *TokenHandler) rejectIncompleteUpstream(tag string, w http.ResponseWriter, upstreamURL, clientID, clientSecret string) bool {
 	if upstreamURL == "" || clientID == "" || clientSecret == "" {
 		h.Log.Errorf("❌ [%s] Upstream configuration incomplete", tag)
-		http.Error(w, "upstream configuration incomplete", http.StatusInternalServerError)
+		writeTokenJSONError(w, http.StatusInternalServerError, "server_error", "upstream configuration incomplete")
 		return false
 	}
 	return true
+}
+
+func writeTokenJSONError(w http.ResponseWriter, status int, errCode, description string) {
+	w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error":             errCode,
+		"error_description": description,
+	})
 }
 
 func (h *TokenHandler) resolveUpstreamTokenURL(upstreamURL, tag string, logResolve bool) string {

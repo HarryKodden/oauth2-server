@@ -2,6 +2,8 @@ package token
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"oauth2-server/internal/attestation"
@@ -10,6 +12,7 @@ import (
 	"oauth2-server/internal/metrics"
 	"oauth2-server/internal/store"
 	"oauth2-server/pkg/config"
+	"strings"
 	"time"
 
 	"github.com/ory/fosite"
@@ -237,7 +240,37 @@ func ensureClientIDFromBasicAuth(r *http.Request) {
 	}
 	if username, _, ok := r.BasicAuth(); ok {
 		r.Form.Set("client_id", username)
+		return
 	}
+	// private_key_jwt / client_secret_jwt often omit form client_id; peek assertion.
+	if assertion := r.FormValue("client_assertion"); assertion != "" {
+		if cid := clientIDFromAssertionJWT(assertion); cid != "" {
+			r.Form.Set("client_id", cid)
+		}
+	}
+}
+
+// clientIDFromAssertionJWT peeks sub/iss from an unverified client_assertion JWT for routing.
+func clientIDFromAssertionJWT(clientAssertion string) string {
+	parts := strings.Split(clientAssertion, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims map[string]interface{}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return ""
+	}
+	if sub, ok := claims["sub"].(string); ok && sub != "" {
+		return sub
+	}
+	if iss, ok := claims["iss"].(string); ok && iss != "" {
+		return iss
+	}
+	return ""
 }
 
 func (h *TokenHandler) dispatchProxyGrant(w http.ResponseWriter, r *http.Request, grantType string) bool {
