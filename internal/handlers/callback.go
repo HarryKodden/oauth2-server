@@ -127,14 +127,19 @@ func (h *CallbackHandler) completeProxyAuthorization(w http.ResponseWriter, r *h
 		h.Log.Printf("✅ [PROXY-CALLBACK] Bound auth code to dpop_jkt: %s", sess.DPoPJKT)
 	}
 
-	// Build redirect to original client redirect URI
+	// Build redirect to original client redirect URI (RFC 9207 iss)
 	redirect := sess.OriginalRedirectURI
-	// Preserve original state
 	sep := "?"
 	if strings.Contains(redirect, "?") {
 		sep = "&"
 	}
-	redirectURL := fmt.Sprintf("%s%scode=%s&state=%s", redirect, sep, url.QueryEscape(code), url.QueryEscape(sess.OriginalState))
+	issuer := strings.TrimRight(h.Configuration.GetEffectiveBaseURL(r), "/")
+	redirectURL := fmt.Sprintf("%s%scode=%s&state=%s&iss=%s",
+		redirect, sep,
+		url.QueryEscape(code),
+		url.QueryEscape(sess.OriginalState),
+		url.QueryEscape(issuer),
+	)
 
 	h.Log.Printf("✅ [PROXY-CALLBACK] Completing authorization, redirecting to: %s", redirectURL)
 	http.Redirect(w, r, redirectURL, http.StatusSeeOther)

@@ -356,6 +356,11 @@ func (h *AuthorizeHandler) writeLocalAuthorizeResponse(ctx context.Context, w ht
 		h.OAuth2Provider.WriteAuthorizeError(ctx, w, ar, authErr)
 		return
 	}
+	// RFC 9207 — include iss in the authorization response
+	issuer := strings.TrimRight(h.Configuration.PublicBaseURL, "/")
+	if issuer != "" {
+		response.AddParameter("iss", issuer)
+	}
 	h.Log.Printf("🔍 Sending back response to requestor...")
 	h.Log.Printf("🔍 Response details before WriteAuthorizeResponse:")
 	h.Log.Printf("🔍 Response headers: %+v", response.GetHeader())

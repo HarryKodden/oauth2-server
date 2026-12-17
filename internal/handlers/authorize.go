@@ -28,11 +28,12 @@ type AuthorizeHandler struct {
 	Metrics            *metrics.MetricsCollector
 	Storage            store.Storage
 	UpstreamSessionMap *map[string]UpstreamSessionData
+	ClientAuth         fosite.ClientAuthenticationStrategy
 	browserLogins      *browserLoginStore
 }
 
 // NewAuthorizeHandler creates a new authorization handler
-func NewAuthorizeHandler(oauth2Provider fosite.OAuth2Provider, configuration *config.Config, log *logrus.Logger, metricsCollector *metrics.MetricsCollector, storage store.Storage, upstreamSessionMap *map[string]UpstreamSessionData) *AuthorizeHandler {
+func NewAuthorizeHandler(oauth2Provider fosite.OAuth2Provider, configuration *config.Config, log *logrus.Logger, metricsCollector *metrics.MetricsCollector, storage store.Storage, upstreamSessionMap *map[string]UpstreamSessionData, clientAuth fosite.ClientAuthenticationStrategy) *AuthorizeHandler {
 	return &AuthorizeHandler{
 		OAuth2Provider:     oauth2Provider,
 		Configuration:      configuration,
@@ -40,6 +41,7 @@ func NewAuthorizeHandler(oauth2Provider fosite.OAuth2Provider, configuration *co
 		Metrics:            metricsCollector,
 		Storage:            storage,
 		UpstreamSessionMap: upstreamSessionMap,
+		ClientAuth:         clientAuth,
 		browserLogins:      newBrowserLoginStore(),
 	}
 }
@@ -49,7 +51,7 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Log.Printf("🚀 [AUTH-HANDLER] Authorization request received: %s %s", r.Method, r.URL.String())
 
 	if r.Method == http.MethodPost && h.isPushedAuthorizeRequest(r) {
-		h.Log.Printf("🚀 [PUSHED-AUTHORIZE-REQUEST-HANDLER] Pushed Authorization Request detected")
+		h.Log.Printf("🚀 [PUSHED-AUTHORIZE-REQUEST-HANDLER] Pushed Authorization Request detected on /authorize")
 		h.handlePushedAuthorizeRequest(w, r)
 		return
 	}
@@ -72,6 +74,27 @@ func (h *AuthorizeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.Log.Printf("🏠 [AUTH-HANDLER] Local mode, proceeding with regular authorization")
 	h.serveLocalAuthorize(w, r)
+}
+
+// ServePAR handles RFC 9126 Pushed Authorization Requests at /par.
+func (h *AuthorizeHandler) ServePAR(w http.ResponseWriter, r *http.Request) {
+	h.Log.Printf("🚀 [PAR] Request received: %s %s", r.Method, r.URL.String())
+	if r.Method != http.MethodPost {
+		writePARError(w, http.StatusMethodNotAllowed, "invalid_request", "PAR endpoint only accepts POST")
+		return
+	}
+	h.handlePushedAuthorizeRequest(w, r)
+}
+
+func writePARError(w http.ResponseWriter, status int, errCode, description string) {
+	w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error":             errCode,
+		"error_description": description,
+	})
 }
 
 // AuthTemplateData represents the data structure for the unified authorization template
@@ -663,53 +686,44 @@ func (h *AuthorizeHandler) hasPARClientAuthentication(r *http.Request) bool {
 	return false
 }
 
-// handlePushedAuthorizeRequest handles POST requests to /authorize for Pushed Authorization Requests
+// handlePushedAuthorizeRequest handles RFC 9126 PAR (POST /par or client-auth POST /authorize).
 func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r *http.Request) {
 	h.Log.Printf("🚀 [PUSHED-AUTHORIZE-REQUEST-HANDLER] Pushed Authorization Request received: %s %s", r.Method, r.URL.String())
 
-	// Parse form data
 	if err := r.ParseForm(); err != nil {
 		h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Failed to parse form: %v", err)
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		writePARError(w, http.StatusBadRequest, "invalid_request", "Invalid form data")
 		return
 	}
 
-	// Extract client_id
-	clientID := r.Form.Get("client_id")
-	if clientID == "" {
-		h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Missing client_id")
-		http.Error(w, "Missing client_id", http.StatusBadRequest)
+	clientID, ok := h.authenticatePARClient(w, r)
+	if !ok {
 		return
 	}
 
-	// Validate client exists
-	if _, err := h.Storage.GetClient(r.Context(), clientID); err != nil {
-		h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Client validation failed: %v", err)
-		http.Error(w, "Unknown client", http.StatusBadRequest)
-		return
-	}
-
-	// Generate request URI
 	requestURI, err := h.generateRequestURI()
 	if err != nil {
 		h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Failed to generate request URI: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		writePARError(w, http.StatusInternalServerError, "server_error", "Internal server error")
 		return
 	}
 
-	// Store PAR request parameters
 	parameters := make(map[string]string)
 	for key, values := range r.Form {
 		if len(values) > 0 {
 			parameters[key] = values[0]
 		}
 	}
+	// Ensure client_id is stored even when supplied only via Basic auth
+	if parameters["client_id"] == "" {
+		parameters["client_id"] = clientID
+	}
 
 	// RFC 9449 §10.1: DPoP on PAR binds the authorization to the proof key
 	if h.Configuration.DPoP != nil && h.Configuration.DPoP.Enabled {
 		if jkt, err := ExtractAuthorizeDPoPJKT(r); err != nil {
 			h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Invalid DPoP binding: %v", err)
-			http.Error(w, "Invalid DPoP proof", http.StatusBadRequest)
+			writePARError(w, http.StatusBadRequest, "invalid_dpop_proof", "Invalid DPoP proof")
 			return
 		} else if jkt != "" {
 			parameters["dpop_jkt"] = jkt
@@ -720,28 +734,56 @@ func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r
 	parRequest := &types.PARRequest{
 		RequestURI: requestURI,
 		ClientID:   clientID,
-		ExpiresAt:  time.Now().Add(10 * time.Minute), // PAR requests expire in 10 minutes per RFC
+		ExpiresAt:  time.Now().Add(10 * time.Minute),
 		Parameters: parameters,
 	}
 
-	// Store in storage
 	if err := h.Storage.StorePARRequest(r.Context(), parRequest); err != nil {
 		h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Failed to store PAR request: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		writePARError(w, http.StatusInternalServerError, "server_error", "Internal server error")
 		return
 	}
 
 	h.Log.Printf("✅ [PUSHED-AUTHORIZE-REQUEST-HANDLER] PAR request stored with URI: %s", requestURI)
 
-	// Return response
-	response := map[string]interface{}{
+	w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.WriteHeader(http.StatusCreated) // RFC 9126 §2.2
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"request_uri": requestURI,
-		"expires_in":  600, // 10 minutes in seconds
+		"expires_in":  600,
+	})
+}
+
+// authenticatePARClient verifies client authentication (RFC 9126 §2) and returns the client_id.
+func (h *AuthorizeHandler) authenticatePARClient(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if h.ClientAuth != nil {
+		client, err := h.ClientAuth(r.Context(), r, r.Form)
+		if err != nil {
+			h.Log.Errorf("❌ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Client authentication failed: %v", err)
+			writePARError(w, http.StatusUnauthorized, "invalid_client", "Client authentication failed")
+			return "", false
+		}
+		return client.GetID(), true
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache, no-store")
-	json.NewEncoder(w).Encode(response)
+	// Fallback when strategy is not wired (should not happen in production)
+	clientID := r.Form.Get("client_id")
+	if clientID == "" {
+		if u, _, ok := r.BasicAuth(); ok {
+			clientID = u
+		}
+	}
+	if clientID == "" {
+		writePARError(w, http.StatusBadRequest, "invalid_request", "Missing client_id")
+		return "", false
+	}
+	if _, err := h.Storage.GetClient(r.Context(), clientID); err != nil {
+		writePARError(w, http.StatusUnauthorized, "invalid_client", "Unknown client")
+		return "", false
+	}
+	return clientID, true
 }
 
 // generateRequestURI generates a unique request URI for PAR

@@ -112,11 +112,13 @@ if [ $? -ne 0 ]; then
 fi
 
 CLIENT_ID=$(echo "$CLIENT_RESPONSE" | grep -o '"client_id":"[^"]*"' | cut -d'"' -f4)
+CLIENT_SECRET=$(echo "$CLIENT_RESPONSE" | grep -o '"client_secret":"[^"]*"' | cut -d'"' -f4)
 print_status "success" "Client registered with ID: $CLIENT_ID"
 
-# Step 2: Test PAR request in proxy mode
+# Step 2: Test PAR request in proxy mode (canonical endpoint /par + client auth)
 print_status "info" "Step 2: Testing PAR request in proxy mode..."
-PAR_RESPONSE=$(curl -s -X POST "$SERVER_URL/authorize" \
+PAR_RESPONSE=$(curl -s -X POST "$SERVER_URL/par" \
+    -u "$CLIENT_ID:$CLIENT_SECRET" \
     -H "Content-Type: application/x-www-form-urlencoded" \
     -d "client_id=$CLIENT_ID&response_type=code&scope=openid%20profile&redirect_uri=${CLIENT_REDIRECT_URI}&state=test-state")
 
@@ -145,8 +147,8 @@ if [ $? -ne 0 ]; then
 fi
 
 PAR_ENDPOINT=$(echo "$DISCOVERY_RESPONSE" | grep -o '"pushed_authorization_request_endpoint":"[^"]*"' | cut -d'"' -f4)
-if [ "$PAR_ENDPOINT" != "$SERVER_URL/authorize" ]; then
-    print_status "error" "PAR endpoint URL is incorrect: $PAR_ENDPOINT"
+if [ "$PAR_ENDPOINT" != "$SERVER_URL/par" ]; then
+    print_status "error" "PAR endpoint URL is incorrect: $PAR_ENDPOINT (expected $SERVER_URL/par)"
     exit 1
 fi
 
@@ -200,9 +202,6 @@ fi
 
 # Step 6: Exchange authorization code for tokens
 print_status "info" "Step 6: Exchanging authorization code for tokens..."
-
-# Extract client secret from registration response
-CLIENT_SECRET=$(echo "$CLIENT_RESPONSE" | grep -o '"client_secret":"[^"]*"' | cut -d'"' -f4)
 
 TOKEN_RESPONSE=$(curl -s -X POST "$SERVER_URL/token" \
   -H "Content-Type: application/x-www-form-urlencoded" \

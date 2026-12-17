@@ -89,10 +89,10 @@ if [ -z "$CLIENT_SECRET" ]; then
 fi
 echo "✅ Client registered with ID: $CLIENT_ID"
 
-# Step 2: Test PAR request (RFC 9126 requires client authentication)
+# Step 2: Test PAR request at /par (RFC 9126; client authentication required)
 echo ""
 echo "🧪 Step 2: Testing PAR request..."
-PAR_RESPONSE=$(curl -s -X POST "$SERVER_URL/authorize" \
+PAR_RESPONSE=$(curl -s -X POST "$SERVER_URL/par" \
     -H "Content-Type: application/x-www-form-urlencoded" \
     -u "$CLIENT_ID:$CLIENT_SECRET" \
     -d "client_id=$CLIENT_ID&response_type=code&scope=openid%20profile&redirect_uri=${SERVER_URL}/callback&state=test-state")
@@ -124,9 +124,9 @@ echo "🧪 Step 3: Testing authorization with request_uri..."
 DISCOVERY_RESPONSE=$(curl -s "$SERVER_URL/.well-known/openid-configuration")
 PAR_ENDPOINT=$(echo "$DISCOVERY_RESPONSE" | grep -o '"pushed_authorization_request_endpoint":"[^"]*"' | cut -d'"' -f4)
 
-if [ "$PAR_ENDPOINT" != "$SERVER_URL/authorize" ]; then
+if [ "$PAR_ENDPOINT" != "$SERVER_URL/par" ]; then
     echo "❌ PAR endpoint not found in discovery"
-    echo "Expected: $SERVER_URL/authorize"
+    echo "Expected: $SERVER_URL/par"
     echo "Got: $PAR_ENDPOINT"
     exit 1
 fi

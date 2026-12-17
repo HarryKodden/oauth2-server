@@ -89,6 +89,9 @@ var (
 	// RFC 7523 client assertion verifier
 	assertionVerifier *auth.AssertionVerifier
 
+	// Client authentication strategy (token + PAR)
+	clientAuthStrategy fosite.ClientAuthenticationStrategy
+
 	// Signer for JWT ID token signing (RS256)
 	jwtSigner *jwt.DefaultSigner
 
@@ -211,6 +214,8 @@ func initializeOAuth2Provider() error {
 		IDTokenIssuer: configuration.PublicBaseURL,
 		// RFC 7523 audience identity (token endpoint)
 		TokenURL: tokenURL,
+		// PKCE enforcement (FAPI2 / security best practice)
+		EnforcePKCE: configuration.Security.EnablePKCE,
 		// RFC 8693
 		TokenExchangeEnabled: true,
 		TokenExchangeTokenTypes: []string{
@@ -218,18 +223,20 @@ func initializeOAuth2Provider() error {
 			"urn:ietf:params:oauth:token-type:refresh_token",
 		},
 	}
-	log.Printf("✅ Fosite config created")
+	log.Printf("✅ Fosite config created (EnforcePKCE=%t)", config.EnforcePKCE)
 
-	// RFC 7523 accepted audiences: token endpoint, issuer, introspection endpoint
+	parURL := strings.TrimRight(configuration.PublicBaseURL, "/") + "/par"
+	// RFC 7523 accepted audiences: token endpoint, issuer, introspection, PAR
 	assertionAudiences := []string{
 		tokenURL,
 		strings.TrimRight(configuration.PublicBaseURL, "/"),
 		configuration.PublicBaseURL,
 		introspectURL,
+		parURL,
 	}
 	assertionVerifier = auth.NewAssertionVerifier(customStorage, secretManager, assertionAudiences)
-	authStrategy := auth.NewClientAuthStrategy(attestationManager, customStorage, configuration, assertionVerifier)
-	config.ClientAuthenticationStrategy = authStrategy
+	clientAuthStrategy = auth.NewClientAuthStrategy(attestationManager, customStorage, configuration, assertionVerifier)
+	config.ClientAuthenticationStrategy = clientAuthStrategy
 	log.Printf("✅ Client authentication strategy configured (RFC 7523 + attestation)")
 
 	// Setup the RFC8693 handler...
@@ -295,7 +302,7 @@ func initializeHandlers() {
 	oauth2DiscoveryHandler = handlers.NewOAuth2DiscoveryHandler(configuration, attestationManager)
 
 	// Initialize OAuth2 flow handlers
-	authorizeHandler = handlers.NewAuthorizeHandler(oauth2Provider, configuration, log, metricsCollector, customStorage, &UpstreamSessionMap)
+	authorizeHandler = handlers.NewAuthorizeHandler(oauth2Provider, configuration, log, metricsCollector, customStorage, &UpstreamSessionMap, clientAuthStrategy)
 	tokenHandler = token.NewTokenHandler(oauth2Provider, configuration, log, metricsCollector, attestationManager, customStorage, secretManager, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, &deviceCodeToUpstreamMap, &accessTokenToIssuerStateMap, AccessTokenStrategy, RefreshTokenStrategy, jwtSigner)
 	introspectionHandler = handlers.NewIntrospectionHandler(oauth2Provider, configuration, log, attestationManager, dataStore, secretManager, assertionVerifier, privilegedClientSecrets, &accessTokenToIssuerStateMap)
 	authorizationIntrospectionHandler = handlers.NewAuthorizationIntrospectionHandler(oauth2Provider, configuration, log, dataStore, secretManager, privilegedClientSecrets, &accessTokenToIssuerStateMap)
@@ -361,6 +368,7 @@ func setupRoutes() {
 
 	// OAuth2 endpoints - use mode-aware handlers
 	http.Handle("/authorize", corsAndProxyMiddleware(metricsCollector.Middleware(http.HandlerFunc(authorizeHandler.ServeHTTP))))
+	http.Handle("/par", corsAndProxyMiddleware(metricsCollector.Middleware(http.HandlerFunc(authorizeHandler.ServePAR))))
 	http.Handle("/token", corsAndProxyMiddleware(metricsCollector.Middleware(http.HandlerFunc(tokenHandler.ServeHTTP))))
 	http.Handle("/introspect", corsAndProxyMiddleware(metricsCollector.Middleware(http.HandlerFunc(introspectionHandler.ServeHTTP))))
 	http.Handle("/authorization-introspection", corsAndProxyMiddleware(metricsCollector.Middleware(http.HandlerFunc(authorizationIntrospectionHandler.ServeHTTP))))

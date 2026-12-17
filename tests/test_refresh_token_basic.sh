@@ -90,11 +90,12 @@ print_success "Registered confidential client with ID: $CLIENT_ID"
 # Step 2: Perform authorization code flow to get initial tokens including refresh token
 print_status "Step 2: Performing authorization code flow to obtain initial tokens..."
 
-# Skip PKCE for now to test basic flow
+# PKCE is enforced for the authorization code flow
+generate_pkce
 SCOPE_ENCODED=$(echo "$SCOPE" | sed 's/ /%20/g')
-AUTH_URL="${SERVER_URL}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${REDIRECT_URI}&scope=${SCOPE_ENCODED}&state=teststate123"
+AUTH_URL="${SERVER_URL}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${REDIRECT_URI}&scope=${SCOPE_ENCODED}&state=teststate123&code_challenge=${CODE_CHALLENGE}&code_challenge_method=S256"
 
-print_status "Authorization URL (without PKCE): $AUTH_URL"
+print_status "Authorization URL (with PKCE): $AUTH_URL"
 
 # Get login form
 print_status "Making GET request to authorization endpoint..."
@@ -155,7 +156,7 @@ print_status "Step 3: Exchanging authorization code for access and refresh token
 TOKEN_RESPONSE=$(curl -s -X POST "${SERVER_URL}/token" \
     -u "${CLIENT_ID}:${CLIENT_SECRET}" \
     -H "Content-Type: application/x-www-form-urlencoded" \
-    -d "grant_type=authorization_code&code=${AUTH_CODE}&redirect_uri=${REDIRECT_URI}")
+    -d "grant_type=authorization_code&code=${AUTH_CODE}&redirect_uri=${REDIRECT_URI}&code_verifier=${CODE_VERIFIER}")
 
 if [ $? -ne 0 ]; then
     print_error "Token exchange request failed"

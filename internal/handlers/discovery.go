@@ -52,13 +52,18 @@ func (h *DiscoveryHandler) proxyUpstreamMetadata(w http.ResponseWriter) (map[str
 }
 
 func applyDiscoveryExtensions(wellKnown map[string]interface{}, cfg *config.Config) {
+	// RFC 9207 — always advertise issuer in authorization responses
+	wellKnown["authorization_response_iss_parameter_supported"] = true
+	// RFC 9126 — PAR is required for FAPI2 / modern AS profiles
+	wellKnown["require_pushed_authorization_requests"] = true
+
 	if cfg.DPoP != nil && cfg.DPoP.Enabled {
 		wellKnown["dpop_signing_alg_values_supported"] = dpop.SupportedAlgs
 		if cfg.DPoP.NonceRequired {
 			wellKnown["dpop_nonce_required"] = true
 		}
 	}
-	if cfg.CIMD.Enabled {
+	if cfg.CIMD != nil && cfg.CIMD.Enabled {
 		wellKnown["client_id_metadata_document_supported"] = true
 	}
 }
@@ -74,16 +79,14 @@ func mergeUpstreamDiscoveryMetadata(wellKnown, upstream map[string]interface{}) 
 		"scopes_supported",
 		"claims_supported",
 		"response_types_supported",
-		"code_challenge_methods_supported",
+		// code_challenge_methods_supported: keep local (S256) — do not overwrite with upstream
 		"subject_types_supported",
 		"id_token_signing_alg_values_supported",
 		"id_token_encryption_alg_values_supported",
 		"id_token_encryption_enc_values_supported",
 		"userinfo_signing_alg_values_supported",
 		"response_modes_supported",
-		"token_endpoint_auth_methods_supported",
-		"token_endpoint_auth_signing_alg_values_supported",
-		"introspection_endpoint_auth_signing_alg_values_supported",
+		// token_endpoint_auth_methods_supported: union below (must keep private_key_jwt)
 		"acr_values_supported",
 		"display_values_supported",
 		"claim_types_supported",
@@ -92,26 +95,56 @@ func mergeUpstreamDiscoveryMetadata(wellKnown, upstream map[string]interface{}) 
 	} {
 		copyUpstreamDiscoveryKey(wellKnown, upstream, key)
 	}
+	// Union local capabilities with upstream so proxy mode does not drop AS-local methods/algs
+	mergeStringSliceUnion(wellKnown, upstream, "token_endpoint_auth_methods_supported")
+	mergeStringSliceUnion(wellKnown, upstream, "token_endpoint_auth_signing_alg_values_supported")
+	mergeStringSliceUnion(wellKnown, upstream, "introspection_endpoint_auth_signing_alg_values_supported")
 	mergeUpstreamGrantTypes(wellKnown, upstream)
 }
 
-func mergeUpstreamGrantTypes(wellKnown, upstream map[string]interface{}) {
-	upstreamGrantTypes, ok := upstream["grant_types_supported"]
-	if !ok {
-		return
-	}
-	grantTypesList, ok := upstreamGrantTypes.([]interface{})
-	if !ok {
-		return
-	}
-	mergedGrantTypes := make([]string, 0, len(grantTypesList)+1)
-	for _, gt := range grantTypesList {
-		gtStr, ok := gt.(string)
-		if !ok {
-			continue
+func asStringSlice(v interface{}) []string {
+	switch vals := v.(type) {
+	case []string:
+		out := make([]string, len(vals))
+		copy(out, vals)
+		return out
+	case []interface{}:
+		out := make([]string, 0, len(vals))
+		for _, item := range vals {
+			s, ok := item.(string)
+			if !ok {
+				continue
+			}
+			out = append(out, s)
 		}
-		mergedGrantTypes = append(mergedGrantTypes, gtStr)
+		return out
+	default:
+		return nil
 	}
+}
+
+// mergeStringSliceUnion keeps local values and adds any upstream entries not already present.
+func mergeStringSliceUnion(wellKnown, upstream map[string]interface{}, key string) {
+	local := asStringSlice(wellKnown[key])
+	up := asStringSlice(upstream[key])
+	if len(up) == 0 {
+		return
+	}
+	merged := append([]string{}, local...)
+	for _, item := range up {
+		if !contains(merged, item) {
+			merged = append(merged, item)
+		}
+	}
+	wellKnown[key] = merged
+}
+
+func mergeUpstreamGrantTypes(wellKnown, upstream map[string]interface{}) {
+	upstreamGrantTypes := asStringSlice(upstream["grant_types_supported"])
+	if len(upstreamGrantTypes) == 0 {
+		return
+	}
+	mergedGrantTypes := append([]string{}, upstreamGrantTypes...)
 	if !contains(mergedGrantTypes, "urn:ietf:params:oauth:grant-type:token-exchange") {
 		mergedGrantTypes = append(mergedGrantTypes, "urn:ietf:params:oauth:grant-type:token-exchange")
 	}
@@ -122,7 +155,7 @@ func localDiscoveryMetadata(baseURL string) map[string]interface{} {
 	return map[string]interface{}{
 		"issuer":                                baseURL,
 		"authorization_endpoint":                baseURL + "/authorize",
-		"pushed_authorization_request_endpoint": baseURL + "/authorize",
+		"pushed_authorization_request_endpoint": baseURL + "/par",
 		"token_endpoint":                        baseURL + "/token",
 		"jwks_uri":                              baseURL + "/.well-known/jwks.json",
 		"registration_endpoint":                 baseURL + "/register",
@@ -187,8 +220,10 @@ func localDiscoveryMetadata(baseURL string) map[string]interface{} {
 			"HS256", "HS384", "HS512",
 		},
 		"code_challenge_methods_supported": []string{
-			"plain", "S256",
+			"S256",
 		},
+		"authorization_response_iss_parameter_supported": true,
+		"require_pushed_authorization_requests":          true,
 		"subject_types_supported": []string{
 			"public", "pairwise",
 		},

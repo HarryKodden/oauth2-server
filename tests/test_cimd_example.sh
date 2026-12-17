@@ -66,8 +66,12 @@ if ! curl -s "$SERVER_URL/health" > /dev/null; then
     exit 1
 fi
 
+# PKCE is enforced for the authorization code flow
+CODE_VERIFIER="cimd-example-verifier-1234567890123456789012"
+CODE_CHALLENGE=$(echo -n "$CODE_VERIFIER" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
+
 echo "🔍 Triggering authorization request with client_id=$METADATA_URL"
-AUTH_URL="$SERVER_URL/authorize?response_type=code&client_id=$METADATA_URL&redirect_uri=${METADATA_BASE}/callback&scope=openid&state=teststate"
+AUTH_URL="$SERVER_URL/authorize?response_type=code&client_id=$METADATA_URL&redirect_uri=${METADATA_BASE}/callback&scope=openid&state=teststate&code_challenge=${CODE_CHALLENGE}&code_challenge_method=S256"
 
 RESP=$(curl -s -i -X GET "$AUTH_URL" -H "Accept: text/html")
 
@@ -92,7 +96,10 @@ POST_RESP=$(curl -s -i -X POST "$SERVER_URL/authorize" \
     -d "response_type=code" \
     -d "scope=openid" \
     -d "state=teststate" \
+    -d "code_challenge=$CODE_CHALLENGE" \
+    -d "code_challenge_method=S256" \
     -d "username=$TEST_USERNAME" \
+    -d "password=${TEST_PASSWORD:-password123}" \
     -H "Accept: text/html")
 
 if echo "$POST_RESP" | grep -qi "Location:"; then
@@ -112,7 +119,8 @@ if echo "$POST_RESP" | grep -qi "Location:"; then
         -d "grant_type=authorization_code" \
         -d "code=$CODE" \
         -d "redirect_uri=${METADATA_BASE}/callback" \
-        -d "client_id=$METADATA_URL")
+        -d "client_id=$METADATA_URL" \
+        -d "code_verifier=$CODE_VERIFIER")
 
     if echo "$TOKEN_RESP" | grep -qi "access_token"; then
         echo "✅ Token endpoint returned tokens for CIMD-created client"

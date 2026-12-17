@@ -262,8 +262,10 @@ func getEndpointFromPath(path string) string {
 		return "health"
 	case path == "/metrics":
 		return "metrics"
-	case path == "/auth" || path == "/oauth/authorize":
+	case path == "/auth" || path == "/oauth/authorize" || path == "/authorize":
 		return "authorize"
+	case path == "/par":
+		return "par"
 	case path == "/oauth/token":
 		return "token"
 	case path == "/oauth/introspect":

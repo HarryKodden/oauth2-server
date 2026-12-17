@@ -46,7 +46,7 @@ func (h *OAuth2DiscoveryHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		// Required fields
 		"issuer":                                baseURL,
 		"authorization_endpoint":                baseURL + "/authorize",
-		"pushed_authorization_request_endpoint": baseURL + "/authorize",
+		"pushed_authorization_request_endpoint": baseURL + "/par",
 		"token_endpoint":                        baseURL + "/token",
 		"jwks_uri":                              baseURL + "/.well-known/jwks.json",
 
@@ -117,11 +117,13 @@ func (h *OAuth2DiscoveryHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 			"HS256", "HS384", "HS512",
 		},
 
-		// PKCE support - TAKEN FROM UPSTREAM
+		// PKCE — S256 only (FAPI2); do not overwrite from upstream
 		"code_challenge_methods_supported": []string{
-			"plain",
 			"S256",
 		},
+
+		"authorization_response_iss_parameter_supported": true,
+		"require_pushed_authorization_requests":          true,
 
 		// Introspection endpoint authentication methods
 		"introspection_endpoint_auth_methods_supported": []string{
@@ -167,20 +169,9 @@ func (h *OAuth2DiscoveryHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 			oauth2Metadata["scopes_supported"] = upstreamScopes
 		}
 
-		// code_challenge_methods_supported
-		if upstreamPKCE, ok := upstream["code_challenge_methods_supported"]; ok {
-			oauth2Metadata["code_challenge_methods_supported"] = upstreamPKCE
-		}
-
-		// token_endpoint_auth_signing_alg_values_supported
-		if upstreamSigningAlgs, ok := upstream["token_endpoint_auth_signing_alg_values_supported"]; ok {
-			oauth2Metadata["token_endpoint_auth_signing_alg_values_supported"] = upstreamSigningAlgs
-		}
-
-		// introspection_endpoint_auth_signing_alg_values_supported
-		if upstreamIntrospectionSigningAlgs, ok := upstream["introspection_endpoint_auth_signing_alg_values_supported"]; ok {
-			oauth2Metadata["introspection_endpoint_auth_signing_alg_values_supported"] = upstreamIntrospectionSigningAlgs
-		}
+		// Keep local token_endpoint_auth_methods / PKCE; union signing algs with upstream
+		mergeStringSliceUnion(oauth2Metadata, upstream, "token_endpoint_auth_signing_alg_values_supported")
+		mergeStringSliceUnion(oauth2Metadata, upstream, "introspection_endpoint_auth_signing_alg_values_supported")
 
 		// device_authorization_endpoint - override with upstream in proxy mode
 		if upstreamDeviceAuth, ok := upstream["device_authorization_endpoint"]; ok {
