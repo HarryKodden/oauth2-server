@@ -36,11 +36,16 @@ func (h *TokenHandler) validateProxyAuthCodeBinding(w http.ResponseWriter, r *ht
 	}
 	if h.AuthCodeIssuedAtMap != nil {
 		if issuedAt, ok := (*h.AuthCodeIssuedAtMap)[code]; ok {
-			// Default 55s: suite WebRunner can take ~50s after callback before /token,
-			// while ensure-*-expired-auth-code pauses ~62s and must still see expiry.
+			// Proxy codes must expire before the FAPI2 expired-code sleep (~62s) but
+			// survive slow WebRunner (~50s). Fosite's AuthorizeCodeLifespan defaults to
+			// 600s — do not use that as the proxy map TTL or the suite will pass a
+			// still-valid code after the pause.
 			ttl := 55 * time.Second
 			if h.Configuration != nil && h.Configuration.Security.AuthorizationCodeExpirySeconds > 0 {
-				ttl = time.Duration(h.Configuration.Security.AuthorizationCodeExpirySeconds) * time.Second
+				cfg := time.Duration(h.Configuration.Security.AuthorizationCodeExpirySeconds) * time.Second
+				if cfg < ttl {
+					ttl = cfg
+				}
 			}
 			if time.Since(issuedAt) > ttl {
 				h.Log.Errorf("❌ [PROXY-AUTH-CODE] Auth code expired (age=%s ttl=%s)", time.Since(issuedAt), ttl)
