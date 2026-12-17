@@ -9,7 +9,9 @@ set -e
 OAUTH2_SERVER_URL="${OAUTH2_SERVER_URL:-http://localhost:8080}"
 CLIENT_ID="test-introspect-attestation-client"
 SCOPE="openid profile"
-AUDIENCE="${OAUTH2_SERVER_URL}/token"
+# FAPI2-SP-FINAL: private_key_jwt / attestation aud must be the AS issuer identifier
+# (not the token or introspection endpoint URL).
+AUDIENCE="${OAUTH2_SERVER_URL}"
 API_KEY="${API_KEY:-super-secure-random-api-key-change-in-production-32-chars-minimum}"
 
 echo "🧪 Introspection with JWT Client Assertion Test"

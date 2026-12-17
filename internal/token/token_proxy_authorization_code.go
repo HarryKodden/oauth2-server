@@ -444,7 +444,8 @@ func (h *TokenHandler) rewriteUpstreamIDToken(ctx context.Context, upstreamIDTok
 		return "", fmt.Errorf("failed to get private key for id_token: %w", err)
 	}
 	h.Log.Debugf("🔍 [REWRITE-ID-TOKEN] final nonce claim before signing: '%v'", claims["nonce"])
-	token := gjwt.NewWithClaims(gjwt.SigningMethodRS256, claims)
+	// FAPI2-SP-FINAL §5.4: id_tokens must use PS256 / ES256 / EdDSA (not RS256).
+	token := gjwt.NewWithClaims(gjwt.SigningMethodPS256, claims)
 	signed, err := attachKIDAndSign(token, priv)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign rewritten id_token: %w", err)
@@ -581,13 +582,13 @@ func (h *TokenHandler) buildSyntheticIDToken(ctx context.Context, accessRequest 
 	}
 	claims := syntheticIDTokenClaims(h.Configuration.PublicBaseURL, h.Configuration.Security.TokenExpirySeconds, accessRequest, ui, sub)
 	if h.Signer == nil || h.Signer.GetPrivateKey == nil {
-		return "", fmt.Errorf("no signer available to sign id_token with RS256")
+		return "", fmt.Errorf("no signer available to sign id_token with PS256")
 	}
 	priv, err := h.Signer.GetPrivateKey(context.Background())
 	if err != nil {
 		return "", fmt.Errorf("failed to get private key for signing id_token: %w", err)
 	}
-	token := gjwt.NewWithClaims(gjwt.SigningMethodRS256, claims)
+	token := gjwt.NewWithClaims(gjwt.SigningMethodPS256, claims)
 	signed, err := attachKIDAndSign(token, priv)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign synthetic id_token: %w", err)

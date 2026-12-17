@@ -35,7 +35,7 @@ func (h *JWKSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"kty": "RSA",
 					"use": "sig",
 					"kid": "oauth2-server-key",
-					"alg": "RS256",
+					"alg": "PS256",
 					"n":   "example-modulus",
 					"e":   "AQAB",
 				},
@@ -81,7 +81,7 @@ func (h *JWKSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"kty": "RSA",
 		"use": "sig",
 		"kid": kid,
-		"alg": "RS256",
+		"alg": "PS256", // FAPI2-permitted; same RSA key as used for id_token signing
 		"n":   nBase64,
 		"e":   eBase64,
 	}

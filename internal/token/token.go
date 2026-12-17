@@ -43,8 +43,10 @@ type TokenHandler struct {
 	AccessTokenToIssuerStateMap *map[string]string
 	AccessTokenStrategy         interface{} // Will be oauth2.AccessTokenStrategy
 	RefreshTokenStrategy        interface{} // Will be oauth2.RefreshTokenStrategy
-	// Signer is used to sign ID tokens (RS256) when proxying upstream id_tokens
+	// Signer is used to sign ID tokens (PS256) when proxying upstream id_tokens
 	Signer *jwt.DefaultSigner
+	// ClientAuth authenticates confidential clients on proxy token paths (skips fosite NewAccessRequest).
+	ClientAuth fosite.ClientAuthenticationStrategy
 }
 
 // NewTokenHandler creates a new TokenHandler
@@ -64,6 +66,7 @@ func NewTokenHandler(
 	accessTokenStrategy interface{},
 	refreshTokenStrategy interface{},
 	signer *jwt.DefaultSigner,
+	clientAuth fosite.ClientAuthenticationStrategy,
 ) *TokenHandler {
 	return &TokenHandler{
 		OAuth2Provider:              provider,
@@ -81,6 +84,7 @@ func NewTokenHandler(
 		AccessTokenStrategy:         accessTokenStrategy,
 		RefreshTokenStrategy:        refreshTokenStrategy,
 		Signer:                      signer,
+		ClientAuth:                  clientAuth,
 	}
 }
 
@@ -250,6 +254,44 @@ func ensureClientIDFromBasicAuth(r *http.Request) {
 	}
 }
 
+// authenticateProxyTokenClient runs client authentication for proxy grant paths that
+// bypass fosite.NewAccessRequest (which would otherwise authenticate).
+func (h *TokenHandler) authenticateProxyTokenClient(w http.ResponseWriter, r *http.Request) bool {
+	if h.ClientAuth == nil {
+		return true
+	}
+	form := r.PostForm
+	if len(form) == 0 {
+		form = r.Form
+	}
+	client, err := h.ClientAuth(r.Context(), r, form)
+	if err != nil {
+		h.Log.Errorf("❌ [TOKEN] Client authentication failed: %v", err)
+		status := http.StatusUnauthorized
+		code := "invalid_client"
+		desc := "Client authentication failed"
+		if rfcErr := fosite.ErrorToRFC6749Error(err); rfcErr != nil {
+			if rfcErr.CodeField > 0 {
+				status = rfcErr.CodeField
+			}
+			if rfcErr.ErrorField != "" {
+				code = rfcErr.ErrorField
+			}
+			if rfcErr.HintField != "" {
+				desc = rfcErr.HintField
+			} else if rfcErr.DescriptionField != "" {
+				desc = rfcErr.DescriptionField
+			}
+		}
+		writeTokenJSONError(w, status, code, desc)
+		return false
+	}
+	if r.Form.Get("client_id") == "" {
+		r.Form.Set("client_id", client.GetID())
+	}
+	return true
+}
+
 // clientIDFromAssertionJWT peeks sub/iss from an unverified client_assertion JWT for routing.
 func clientIDFromAssertionJWT(clientAssertion string) string {
 	parts := strings.Split(clientAssertion, ".")
@@ -280,18 +322,30 @@ func (h *TokenHandler) dispatchProxyGrant(w http.ResponseWriter, r *http.Request
 	switch grantType {
 	case "authorization_code":
 		h.Log.Infof("🔄 [TOKEN] Entering proxy mode for grant_type: %s", grantType)
+		if !h.authenticateProxyTokenClient(w, r) {
+			return true
+		}
 		h.handleProxyAuthorizationCode(w, r)
 		return true
 	case "urn:ietf:params:oauth:grant-type:device_code":
 		h.Log.Infof("🔄 [TOKEN] Entering proxy mode for grant_type: %s", grantType)
+		if !h.authenticateProxyTokenClient(w, r) {
+			return true
+		}
 		h.handleProxyDeviceCode(w, r)
 		return true
 	case "refresh_token":
 		h.Log.Infof("🔄 [TOKEN] Entering proxy mode for grant_type: %s", grantType)
+		if !h.authenticateProxyTokenClient(w, r) {
+			return true
+		}
 		h.handleProxyRefreshToken(w, r)
 		return true
 	case "urn:ietf:params:oauth:grant-type:token-exchange":
 		h.Log.Infof("🔄 [TOKEN] Entering proxy mode for grant_type: %s", grantType)
+		if !h.authenticateProxyTokenClient(w, r) {
+			return true
+		}
 		h.handleProxyTokenExchange(w, r)
 		return true
 	default:

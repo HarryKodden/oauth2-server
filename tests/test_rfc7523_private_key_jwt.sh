@@ -76,11 +76,13 @@ echo "$REG" | grep -q "\"client_id\":\"$CLIENT_ID\"" || { echo "❌ registration
 echo "$REG" | grep -q "private_key_jwt" || { echo "❌ auth method missing"; exit 1; }
 
 TOKEN_URL="$SERVER_URL/token"
+# FAPI2-SP-FINAL: private_key_jwt aud must be the AS issuer identifier (not token URL).
+ISSUER="${SERVER_URL%/}"
 NOW=$(date +%s)
 EXP=$((NOW + 300))
 JTI=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)
 
-python3 - <<'PY' "$WORKDIR" "$CLIENT_ID" "$TOKEN_URL" "$NOW" "$EXP" "$JTI"
+python3 - <<'PY' "$WORKDIR" "$CLIENT_ID" "$ISSUER" "$NOW" "$EXP" "$JTI"
 import base64, hashlib, json, sys
 from pathlib import Path
 from cryptography.hazmat.primitives import hashes, serialization

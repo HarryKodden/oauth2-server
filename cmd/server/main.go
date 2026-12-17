@@ -199,7 +199,6 @@ func initializeOAuth2Provider() error {
 	log.Printf("🔍   Security.JWTSecret length: %d", len(configuration.Security.JWTSecret))
 	log.Printf("🔍   Server.BaseURL: %s", configuration.PublicBaseURL)
 	tokenURL := strings.TrimRight(configuration.PublicBaseURL, "/") + "/token"
-	introspectURL := strings.TrimRight(configuration.PublicBaseURL, "/") + "/introspect"
 	config := &fosite.Config{
 		AccessTokenLifespan:   time.Duration(configuration.Security.TokenExpirySeconds) * time.Second,
 		RefreshTokenLifespan:  time.Duration(configuration.Security.RefreshTokenExpirySeconds) * time.Second,
@@ -225,14 +224,11 @@ func initializeOAuth2Provider() error {
 	}
 	log.Printf("✅ Fosite config created (EnforcePKCE=%t)", config.EnforcePKCE)
 
-	parURL := strings.TrimRight(configuration.PublicBaseURL, "/") + "/par"
-	// RFC 7523 accepted audiences: token endpoint, issuer, introspection, PAR
+	// FAPI2-SP-FINAL: private_key_jwt aud must be the AS issuer identifier (not token/PAR URL).
+	issuer := strings.TrimRight(configuration.PublicBaseURL, "/")
 	assertionAudiences := []string{
-		tokenURL,
-		strings.TrimRight(configuration.PublicBaseURL, "/"),
+		issuer,
 		configuration.PublicBaseURL,
-		introspectURL,
-		parURL,
 	}
 	assertionVerifier = auth.NewAssertionVerifier(customStorage, secretManager, assertionAudiences)
 	clientAuthStrategy = auth.NewClientAuthStrategy(attestationManager, customStorage, configuration, assertionVerifier)
@@ -303,7 +299,7 @@ func initializeHandlers() {
 
 	// Initialize OAuth2 flow handlers
 	authorizeHandler = handlers.NewAuthorizeHandler(oauth2Provider, configuration, log, metricsCollector, customStorage, &UpstreamSessionMap, clientAuthStrategy)
-	tokenHandler = token.NewTokenHandler(oauth2Provider, configuration, log, metricsCollector, attestationManager, customStorage, secretManager, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, &deviceCodeToUpstreamMap, &accessTokenToIssuerStateMap, AccessTokenStrategy, RefreshTokenStrategy, jwtSigner)
+	tokenHandler = token.NewTokenHandler(oauth2Provider, configuration, log, metricsCollector, attestationManager, customStorage, secretManager, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, &deviceCodeToUpstreamMap, &accessTokenToIssuerStateMap, AccessTokenStrategy, RefreshTokenStrategy, jwtSigner, clientAuthStrategy)
 	introspectionHandler = handlers.NewIntrospectionHandler(oauth2Provider, configuration, log, attestationManager, dataStore, secretManager, assertionVerifier, privilegedClientSecrets, &accessTokenToIssuerStateMap)
 	authorizationIntrospectionHandler = handlers.NewAuthorizationIntrospectionHandler(oauth2Provider, configuration, log, dataStore, secretManager, privilegedClientSecrets, &accessTokenToIssuerStateMap)
 	revokeHandler = handlers.NewRevokeHandler(oauth2Provider, log)
