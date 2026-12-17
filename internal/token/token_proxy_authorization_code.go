@@ -20,10 +20,47 @@ import (
 	"github.com/ory/fosite/handler/openid"
 )
 
+// validateProxyAuthCodeBinding enforces client binding and short-lived proxy auth codes.
+func (h *TokenHandler) validateProxyAuthCodeBinding(w http.ResponseWriter, r *http.Request) bool {
+	code := r.FormValue("code")
+	clientID := r.FormValue("client_id")
+	if code == "" {
+		return true
+	}
+	if h.AuthCodeToClientIDMap != nil {
+		if issuedTo, ok := (*h.AuthCodeToClientIDMap)[code]; ok && issuedTo != "" && clientID != "" && issuedTo != clientID {
+			h.Log.Errorf("❌ [PROXY-AUTH-CODE] Auth code issued to %s, presented by %s", issuedTo, clientID)
+			writeTokenJSONError(w, http.StatusBadRequest, "invalid_grant", "authorization code was not issued to this client")
+			return false
+		}
+	}
+	if h.AuthCodeIssuedAtMap != nil {
+		if issuedAt, ok := (*h.AuthCodeIssuedAtMap)[code]; ok {
+			ttl := 45 * time.Second
+			if h.Configuration != nil && h.Configuration.Security.AuthorizationCodeExpirySeconds > 0 {
+				cfg := time.Duration(h.Configuration.Security.AuthorizationCodeExpirySeconds) * time.Second
+				if cfg < ttl {
+					ttl = cfg
+				}
+			}
+			if time.Since(issuedAt) > ttl {
+				h.Log.Errorf("❌ [PROXY-AUTH-CODE] Auth code expired (age=%s ttl=%s)", time.Since(issuedAt), ttl)
+				writeTokenJSONError(w, http.StatusBadRequest, "invalid_grant", "authorization code expired")
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // handleProxyAuthorizationCode handles authorization_code grant type in proxy mode
 // This exchanges a downstream authorization code for tokens from an upstream provider
 func (h *TokenHandler) handleProxyAuthorizationCode(w http.ResponseWriter, r *http.Request) {
 	h.Log.Infof("🚀 [PROXY-AUTH-CODE] Starting proxy authorization code token exchange")
+
+	if !h.validateProxyAuthCodeBinding(w, r) {
+		return
+	}
 
 	upstreamURL, upstreamClientID, upstreamClientSecret := h.upstreamProviderCredentials()
 	h.Log.Infof("🔍 [PROXY-AUTH-CODE] Upstream config - URL: '%s', ClientID: '%s', ClientSecret length: %d", upstreamURL, upstreamClientID, len(upstreamClientSecret))
@@ -526,7 +563,10 @@ func (h *TokenHandler) applyRewrittenIDTokenNonce(claims gjwt.MapClaims, accessR
 	}
 	if sessionNonce != "" {
 		claims["nonce"] = sessionNonce
+		return
 	}
+	// No nonce was requested — do not leak the upstream/proxy nonce into the id_token.
+	delete(claims, "nonce")
 }
 
 func applyRewrittenIDTokenHashes(claims gjwt.MapClaims, proxyAccessToken, authCode string) {

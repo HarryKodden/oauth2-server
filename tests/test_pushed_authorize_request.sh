@@ -89,13 +89,16 @@ if [ -z "$CLIENT_SECRET" ]; then
 fi
 echo "✅ Client registered with ID: $CLIENT_ID"
 
-# Step 2: Test PAR request at /par (RFC 9126; client authentication required)
+# Step 2: Test PAR request at /par (RFC 9126; client authentication + PKCE required)
 echo ""
 echo "🧪 Step 2: Testing PAR request..."
+# shellcheck source=lib/oauth_test_helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/oauth_test_helpers.sh"
+oauth_generate_pkce
 PAR_RESPONSE=$(curl -s -X POST "$SERVER_URL/par" \
     -H "Content-Type: application/x-www-form-urlencoded" \
     -u "$CLIENT_ID:$CLIENT_SECRET" \
-    -d "client_id=$CLIENT_ID&response_type=code&scope=openid%20profile&redirect_uri=${SERVER_URL}/callback&state=test-state")
+    -d "client_id=$CLIENT_ID&response_type=code&scope=openid%20profile&redirect_uri=${SERVER_URL}/callback&state=test-state&code_challenge=${OAUTH_CODE_CHALLENGE}&code_challenge_method=S256")
 
 echo "PAR Response: $PAR_RESPONSE"
 

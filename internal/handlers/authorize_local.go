@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -149,14 +150,22 @@ func dropConsumedRequestURI(r *http.Request) {
 }
 
 func (h *AuthorizeHandler) mergePARParameters(r *http.Request, parameters map[string]string) {
+	// PAR parameters take precedence over front-channel duplicates (FAPI2 / RFC 9126).
+	clientID := r.Form.Get("client_id")
+	requestURI := r.Form.Get("request_uri")
+	merged := make(url.Values)
 	for key, value := range parameters {
-		if _, exists := r.Form[key]; !exists {
-			r.Form[key] = []string{value}
-			h.Log.Printf("🔄 [PAR] Added stored parameter: %s = %s", key, value)
-			continue
-		}
-		h.Log.Printf("🔄 [PAR] Parameter %s already present in request, keeping request value", key)
+		merged.Set(key, value)
+		h.Log.Printf("🔄 [PAR] Applied stored parameter: %s = %s", key, value)
 	}
+	if clientID != "" {
+		merged.Set("client_id", clientID)
+	}
+	if requestURI != "" {
+		merged.Set("request_uri", requestURI)
+	}
+	r.Form = merged
+	r.PostForm = merged
 }
 
 func (h *AuthorizeHandler) deleteUsedPARRequest(ctx context.Context, r *http.Request, requestURI string) {

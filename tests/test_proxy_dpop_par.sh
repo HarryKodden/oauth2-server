@@ -75,28 +75,17 @@ echo "✅ Client registered: $CLIENT_ID"
 # PAR → authorize(request_uri) → code
 par_then_code() {
   local state="dpop-par-state-$(date +%s)-$RANDOM"
-  local par_resp
-  # RFC 9126: PAR requires client authentication (Basic matches token_endpoint_auth_method).
-  par_resp=$(curl -s -X POST "$OAUTH2_SERVER_URL/authorize" \
-    -u "${CLIENT_ID}:${CLIENT_SECRET}" \
-    -H "Content-Type: application/x-www-form-urlencoded" \
-    --data-urlencode "client_id=${CLIENT_ID}" \
-    --data-urlencode "response_type=code" \
-    --data-urlencode "scope=openid profile email" \
-    --data-urlencode "redirect_uri=${TEST_REDIRECT_URI}" \
-    --data-urlencode "state=${state}" \
-    --data-urlencode "dpop_jkt=${EXPECTED_JKT}")
   local request_uri
-  request_uri=$(echo "$par_resp" | jq -r '.request_uri // empty')
-  if [ -z "$request_uri" ] || [ "$request_uri" = "null" ]; then
-    echo "❌ PAR failed: $par_resp" >&2
-    return 1
-  fi
+  # RFC 9126: PAR at /par with client auth + PKCE; dpop_jkt binds the key.
+  # shellcheck source=lib/oauth_test_helpers.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/oauth_test_helpers.sh"
+  oauth_generate_pkce
+  local body="response_type=code&scope=$(oauth_urlencode "openid profile email")&redirect_uri=$(oauth_urlencode "$TEST_REDIRECT_URI")&state=$(oauth_urlencode "$state")&dpop_jkt=$(oauth_urlencode "$EXPECTED_JKT")&code_challenge=${OAUTH_CODE_CHALLENGE}&code_challenge_method=S256"
+  request_uri=$(oauth_par_push "$OAUTH2_SERVER_URL" "$CLIENT_ID" "$CLIENT_SECRET" "$body") || return 1
   echo "   PAR request_uri: $request_uri" >&2
 
-  local encoded_uri
-  encoded_uri=$(printf '%s' "$request_uri" | jq -sRr @uri)
-  local auth_url="${OAUTH2_SERVER_URL}/authorize?request_uri=${encoded_uri}&client_id=${CLIENT_ID}"
+  local auth_url
+  auth_url=$(oauth_authorize_url "$OAUTH2_SERVER_URL" "$CLIENT_ID" "$request_uri")
   local out
   # Prefer GNU timeout; fall back to curl --max-time only
   if command -v timeout >/dev/null 2>&1; then

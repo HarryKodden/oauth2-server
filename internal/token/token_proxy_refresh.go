@@ -321,11 +321,9 @@ func (h *TokenHandler) createProxyTokensForRefresh(w http.ResponseWriter, r *htt
 	h.Log.Infof("✅ [PROXY-REFRESH] Successfully created proxy tokens for client %s", clientID)
 }
 
-func (h *TokenHandler) newProxyRefreshSession(clientID string, priorSession fosite.Session, upstreamTokenResp map[string]interface{}, upstreamAccessToken string) (*openid.DefaultSession, map[string]interface{}) {
+func (h *TokenHandler) newProxyRefreshSession(clientID string, _ fosite.Session, upstreamTokenResp map[string]interface{}, upstreamAccessToken string) (*openid.DefaultSession, map[string]interface{}) {
 	proxySession := newProxyOIDCSession(clientID, nil)
-	if prior := handlers.GetDPoPJKTFromSession(priorSession); prior != "" {
-		_ = handlers.StoreDPoPJKTInSession(proxySession, prior)
-	}
+	// Do not copy prior DPoP jkt — refresh may present a new proof key and rebind.
 	upstreamTokens := map[string]interface{}{
 		"access_token":  upstreamAccessToken,
 		"refresh_token": "",

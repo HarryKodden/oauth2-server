@@ -8,33 +8,38 @@ import (
 	"oauth2-server/internal/store/types"
 	"oauth2-server/pkg/config"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 )
 
 // CallbackHandler manages OAuth2 callback requests for both proxy and local modes
 type CallbackHandler struct {
-	Configuration        *config.Config
-	Log                  *logrus.Logger
-	UpstreamSessionMap   *map[string]UpstreamSessionData
-	AuthCodeToStateMap   *map[string]string
-	AuthCodeToNonceMap   *map[string]string // maps code->original nonce
-	AuthCodeToDPoPJKTMap *map[string]string // maps code->dpop_jkt (RFC 9449 §10 proxy binding)
-	ClaimsHandler        *ClaimsHandler
-	Storage              store.Storage
+	Configuration         *config.Config
+	Log                   *logrus.Logger
+	UpstreamSessionMap    *map[string]UpstreamSessionData
+	AuthCodeToStateMap    *map[string]string
+	AuthCodeToNonceMap    *map[string]string // maps code->original nonce
+	AuthCodeToDPoPJKTMap  *map[string]string // maps code->dpop_jkt (RFC 9449 §10 proxy binding)
+	AuthCodeToClientIDMap *map[string]string
+	AuthCodeIssuedAtMap   *map[string]time.Time
+	ClaimsHandler         *ClaimsHandler
+	Storage               store.Storage
 }
 
 // NewCallbackHandler creates a new callback handler
-func NewCallbackHandler(configuration *config.Config, log *logrus.Logger, upstreamSessionMap *map[string]UpstreamSessionData, authCodeToStateMap *map[string]string, authCodeToNonceMap *map[string]string, authCodeToDPoPJKTMap *map[string]string, claimsHandler *ClaimsHandler, storage store.Storage) *CallbackHandler {
+func NewCallbackHandler(configuration *config.Config, log *logrus.Logger, upstreamSessionMap *map[string]UpstreamSessionData, authCodeToStateMap *map[string]string, authCodeToNonceMap *map[string]string, authCodeToDPoPJKTMap *map[string]string, authCodeToClientIDMap *map[string]string, authCodeIssuedAtMap *map[string]time.Time, claimsHandler *ClaimsHandler, storage store.Storage) *CallbackHandler {
 	return &CallbackHandler{
-		Configuration:        configuration,
-		Log:                  log,
-		UpstreamSessionMap:   upstreamSessionMap,
-		AuthCodeToStateMap:   authCodeToStateMap,
-		AuthCodeToNonceMap:   authCodeToNonceMap,
-		AuthCodeToDPoPJKTMap: authCodeToDPoPJKTMap,
-		ClaimsHandler:        claimsHandler,
-		Storage:              storage,
+		Configuration:         configuration,
+		Log:                   log,
+		UpstreamSessionMap:    upstreamSessionMap,
+		AuthCodeToStateMap:    authCodeToStateMap,
+		AuthCodeToNonceMap:    authCodeToNonceMap,
+		AuthCodeToDPoPJKTMap:  authCodeToDPoPJKTMap,
+		AuthCodeToClientIDMap: authCodeToClientIDMap,
+		AuthCodeIssuedAtMap:   authCodeIssuedAtMap,
+		ClaimsHandler:         claimsHandler,
+		Storage:               storage,
 	}
 }
 
@@ -125,6 +130,20 @@ func (h *CallbackHandler) completeProxyAuthorization(w http.ResponseWriter, r *h
 	if sess.DPoPJKT != "" && h.AuthCodeToDPoPJKTMap != nil && code != "" {
 		(*h.AuthCodeToDPoPJKTMap)[code] = sess.DPoPJKT
 		h.Log.Printf("✅ [PROXY-CALLBACK] Bound auth code to dpop_jkt: %s", sess.DPoPJKT)
+	}
+	if code != "" && sess.ClientID != "" && h.AuthCodeToClientIDMap != nil {
+		(*h.AuthCodeToClientIDMap)[code] = sess.ClientID
+	}
+	if code != "" && h.AuthCodeIssuedAtMap != nil {
+		(*h.AuthCodeIssuedAtMap)[code] = time.Now().UTC()
+	}
+	// Invalidate PAR now that authorization completed (one-time use).
+	if sess.RequestURI != "" && h.Storage != nil {
+		if err := h.Storage.DeletePARRequest(r.Context(), sess.RequestURI); err != nil {
+			h.Log.Warnf("⚠️ [PROXY-CALLBACK] Failed to delete PAR request_uri: %v", err)
+		} else {
+			h.Log.Printf("✅ [PROXY-CALLBACK] Deleted used PAR request: %s", sess.RequestURI)
+		}
 	}
 
 	// Build redirect to original client redirect URI (RFC 9207 iss)

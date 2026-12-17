@@ -226,14 +226,15 @@ func (v *AssertionVerifier) consumeAssertionJTI(ctx context.Context, claims jwt.
 }
 
 func audienceAccepted(assertionAud jwt.Audience, accepted []string) bool {
+	// FAPI2-SP-FINAL: aud must be the AS issuer identifier (single value).
+	// Arrays that mix the issuer with other values must be rejected.
+	if len(assertionAud) != 1 {
+		return false
+	}
+	got := assertionAud[0]
 	for _, want := range accepted {
-		if want == "" {
-			continue
-		}
-		for _, got := range assertionAud {
-			if got == want {
-				return true
-			}
+		if want != "" && got == want {
+			return true
 		}
 	}
 	return false

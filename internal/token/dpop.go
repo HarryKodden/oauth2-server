@@ -27,7 +27,12 @@ func (h *TokenHandler) dpopEnabled() bool {
 }
 
 func (h *TokenHandler) dpopRequired() bool {
-	return h.dpopEnabled() && h.Configuration.DPoP.Required
+	// When DPoP is enabled, require proofs at the token endpoint (FAPI2 sender-constrain).
+	// DPOP_REQUIRED=false still requires a proof if one is enabled on this AS.
+	if !h.dpopEnabled() {
+		return false
+	}
+	return true
 }
 
 func (h *TokenHandler) dpopNonceRequired() bool {
@@ -65,13 +70,11 @@ func (h *TokenHandler) processDPoPForTokenRequest(r *http.Request, session fosit
 	}
 
 	if boundJKT != "" && proof.JKT != boundJKT {
-		return "", fosite.ErrInvalidGrant.WithHint("DPoP proof key does not match authorization binding (dpop_jkt)")
-	}
-
-	if r.FormValue("grant_type") == "refresh_token" {
-		if existing := handlers.GetDPoPJKTFromSession(session); existing != "" && existing != proof.JKT {
-			return "", fosite.ErrInvalidGrant.WithHint("DPoP proof key does not match token binding")
+		// Refresh may present a new DPoP key (suite regenerates); rebind below.
+		if r.FormValue("grant_type") != "refresh_token" {
+			return "", fosite.ErrInvalidGrant.WithHint("DPoP proof key does not match authorization binding (dpop_jkt)")
 		}
+		h.Log.Infof("ℹ️ DPoP refresh with new jkt (was %s, now %s) — rebinding", boundJKT, proof.JKT)
 	}
 
 	if err := handlers.StoreDPoPJKTInSession(session, proof.JKT); err != nil {

@@ -115,12 +115,15 @@ CLIENT_ID=$(echo "$CLIENT_RESPONSE" | grep -o '"client_id":"[^"]*"' | cut -d'"' 
 CLIENT_SECRET=$(echo "$CLIENT_RESPONSE" | grep -o '"client_secret":"[^"]*"' | cut -d'"' -f4)
 print_status "success" "Client registered with ID: $CLIENT_ID"
 
-# Step 2: Test PAR request in proxy mode (canonical endpoint /par + client auth)
+# Step 2: Test PAR request in proxy mode (canonical endpoint /par + client auth + PKCE)
 print_status "info" "Step 2: Testing PAR request in proxy mode..."
+# shellcheck source=lib/oauth_test_helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/oauth_test_helpers.sh"
+oauth_generate_pkce
 PAR_RESPONSE=$(curl -s -X POST "$SERVER_URL/par" \
     -u "$CLIENT_ID:$CLIENT_SECRET" \
     -H "Content-Type: application/x-www-form-urlencoded" \
-    -d "client_id=$CLIENT_ID&response_type=code&scope=openid%20profile&redirect_uri=${CLIENT_REDIRECT_URI}&state=test-state")
+    -d "client_id=$CLIENT_ID&response_type=code&scope=openid%20profile&redirect_uri=${CLIENT_REDIRECT_URI}&state=test-state&code_challenge=${OAUTH_CODE_CHALLENGE}&code_challenge_method=S256")
 
 echo "$PAR_RESPONSE" | grep -o '"request_uri":"[^"]*"' | cut -d'"' -f4 > /dev/null
 if [ $? -ne 0 ]; then

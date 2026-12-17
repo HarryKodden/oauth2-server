@@ -39,6 +39,8 @@ type TokenHandler struct {
 	AuthCodeToStateMap          *map[string]string
 	AuthCodeToNonceMap          *map[string]string // authorization_code -> original_nonce
 	AuthCodeToDPoPJKTMap        *map[string]string // authorization_code -> dpop_jkt (proxy binding)
+	AuthCodeToClientIDMap       *map[string]string
+	AuthCodeIssuedAtMap         *map[string]time.Time
 	DeviceCodeToUpstreamMap     *map[string]handlers.DeviceCodeMapping
 	AccessTokenToIssuerStateMap *map[string]string
 	AccessTokenStrategy         interface{} // Will be oauth2.AccessTokenStrategy
@@ -61,6 +63,8 @@ func NewTokenHandler(
 	authCodeToStateMap *map[string]string,
 	authCodeToNonceMap *map[string]string,
 	authCodeToDPoPJKTMap *map[string]string,
+	authCodeToClientIDMap *map[string]string,
+	authCodeIssuedAtMap *map[string]time.Time,
 	deviceCodeToUpstreamMap *map[string]handlers.DeviceCodeMapping,
 	accessTokenToIssuerStateMap *map[string]string,
 	accessTokenStrategy interface{},
@@ -79,6 +83,8 @@ func NewTokenHandler(
 		AuthCodeToStateMap:          authCodeToStateMap,
 		AuthCodeToNonceMap:          authCodeToNonceMap,
 		AuthCodeToDPoPJKTMap:        authCodeToDPoPJKTMap,
+		AuthCodeToClientIDMap:       authCodeToClientIDMap,
+		AuthCodeIssuedAtMap:         authCodeIssuedAtMap,
 		DeviceCodeToUpstreamMap:     deviceCodeToUpstreamMap,
 		AccessTokenToIssuerStateMap: accessTokenToIssuerStateMap,
 		AccessTokenStrategy:         accessTokenStrategy,

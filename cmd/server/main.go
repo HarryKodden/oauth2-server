@@ -103,6 +103,8 @@ var (
 var authCodeToStateMap = make(map[string]string)                          // authorization_code -> original_state
 var authCodeToNonceMap = make(map[string]string)                          // authorization_code -> original_nonce
 var authCodeToDPoPJKTMap = make(map[string]string)                        // authorization_code -> dpop_jkt
+var authCodeToClientIDMap = make(map[string]string)                       // authorization_code -> client_id
+var authCodeIssuedAtMap = make(map[string]time.Time)                      // authorization_code -> issued_at
 var deviceCodeToUpstreamMap = make(map[string]handlers.DeviceCodeMapping) // proxy_device_code -> upstream device code mapping
 var accessTokenToIssuerStateMap = make(map[string]string)                 // access_token -> issuer_state
 var UpstreamSessionMap = make(map[string]handlers.UpstreamSessionData)    // proxy_state -> upstream session data
@@ -299,7 +301,7 @@ func initializeHandlers() {
 
 	// Initialize OAuth2 flow handlers
 	authorizeHandler = handlers.NewAuthorizeHandler(oauth2Provider, configuration, log, metricsCollector, customStorage, &UpstreamSessionMap, clientAuthStrategy)
-	tokenHandler = token.NewTokenHandler(oauth2Provider, configuration, log, metricsCollector, attestationManager, customStorage, secretManager, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, &deviceCodeToUpstreamMap, &accessTokenToIssuerStateMap, AccessTokenStrategy, RefreshTokenStrategy, jwtSigner, clientAuthStrategy)
+	tokenHandler = token.NewTokenHandler(oauth2Provider, configuration, log, metricsCollector, attestationManager, customStorage, secretManager, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, &authCodeToClientIDMap, &authCodeIssuedAtMap, &deviceCodeToUpstreamMap, &accessTokenToIssuerStateMap, AccessTokenStrategy, RefreshTokenStrategy, jwtSigner, clientAuthStrategy)
 	introspectionHandler = handlers.NewIntrospectionHandler(oauth2Provider, configuration, log, attestationManager, dataStore, secretManager, assertionVerifier, privilegedClientSecrets, &accessTokenToIssuerStateMap)
 	authorizationIntrospectionHandler = handlers.NewAuthorizationIntrospectionHandler(oauth2Provider, configuration, log, dataStore, secretManager, privilegedClientSecrets, &accessTokenToIssuerStateMap)
 	revokeHandler = handlers.NewRevokeHandler(oauth2Provider, log)
@@ -318,7 +320,7 @@ func initializeHandlers() {
 	statusHandler = handlers.NewStatusHandler(configuration, Version, GitCommit, BuildTime)
 	versionHandler = handlers.NewVersionHandler()
 	claimsHandler = handlers.NewClaimsHandler(configuration, log)
-	callbackHandler = handlers.NewCallbackHandler(configuration, log, &UpstreamSessionMap, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, claimsHandler, customStorage)
+	callbackHandler = handlers.NewCallbackHandler(configuration, log, &UpstreamSessionMap, &authCodeToStateMap, &authCodeToNonceMap, &authCodeToDPoPJKTMap, &authCodeToClientIDMap, &authCodeIssuedAtMap, claimsHandler, customStorage)
 
 	// Initialize device flow handler
 	deviceCodeHandler = handlers.NewDeviceCodeHandler(oauth2Provider, dataStore, secretManager, templates, configuration, log, &deviceCodeToUpstreamMap, &UpstreamSessionMap)

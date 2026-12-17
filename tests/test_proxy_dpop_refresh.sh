@@ -1,10 +1,10 @@
 #!/bin/bash
 # Proxy refresh_token flow with RFC 9449 DPoP (DPOP_REQUIRED=true).
-# Verifies DPoP binding is preserved across refresh:
+# Verifies DPoP binding across refresh:
 #  1) Initial auth-code mint with dpop_jkt + proof
 #  2) Refresh without DPoP is rejected
-#  3) Refresh with wrong key is rejected
-#  4) Refresh with same key succeeds (token_type=DPoP, same cnf.jkt)
+#  3) Refresh with a new DPoP key rebinds (suite-style rotation)
+#  4) Refresh with the rebound key succeeds (token_type=DPoP, same cnf.jkt)
 
 set -euo pipefail
 
@@ -18,7 +18,8 @@ TEST_REDIRECT_URI="http://127.0.0.1:34567/callback"
 TEST_SCOPE="openid profile email"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 KEY_FILE="${TMPDIR:-/tmp}/dpop-proxy-refresh-key.$$"
-trap 'rm -f "$KEY_FILE"' EXIT
+REBIND_KEY="${TMPDIR:-/tmp}/dpop-proxy-refresh-rebind.$$"
+trap 'rm -f "$KEY_FILE" "$REBIND_KEY"' EXIT
 
 echo "🧪 Proxy Refresh Token + DPoP (DPOP_REQUIRED) Test"
 echo "==================================================="
@@ -136,27 +137,45 @@ echo "✅ Refresh without DPoP rejected"
 rm -f "$NO_BODY"
 
 echo ""
-echo "📋 Step 5: Refresh with mismatched DPoP key must fail..."
-WRONG_KEY="${TMPDIR:-/tmp}/dpop-proxy-refresh-wrong.$$"
-PROOF_WRONG=$(go run "$ROOT_DIR/scripts/dpop-proof" -htm POST -htu "$HTU" -key "$WRONG_KEY" | sed -n '1p')
-rm -f "$WRONG_KEY"
-MIS_BODY=$(mktemp)
-MIS_CODE=$(curl -s -o "$MIS_BODY" -w "%{http_code}" -X POST "$OAUTH2_SERVER_URL/token" \
+echo "📋 Step 5: Refresh with a new DPoP key rebinds (suite-style key rotation)..."
+# processDPoPForTokenRequest allows refresh_token to present a new jkt and rebind.
+REBIND_OUT=$(go run "$ROOT_DIR/scripts/dpop-proof" -htm POST -htu "$HTU" -key "$REBIND_KEY")
+PROOF_REBIND=$(echo "$REBIND_OUT" | sed -n '1p')
+REBIND_JKT=$(echo "$REBIND_OUT" | sed -n '2p')
+REBIND_RESP=$(curl -s -X POST "$OAUTH2_SERVER_URL/token" \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
   -H "Content-Type: application/x-www-form-urlencoded" \
-  -H "DPoP: $PROOF_WRONG" \
+  -H "DPoP: $PROOF_REBIND" \
   -d "grant_type=refresh_token&refresh_token=$REFRESH_TOKEN")
-echo "   HTTP $MIS_CODE: $(cat "$MIS_BODY")"
-if [ "$MIS_CODE" = "200" ]; then
-  echo "❌ Refresh accepted mismatched DPoP key"
+echo "   Rebind response: $(echo "$REBIND_RESP" | jq -c '{token_type, cnf, has_at: (.access_token != null)}')"
+REBIND_AT=$(echo "$REBIND_RESP" | jq -r '.access_token // empty')
+REBIND_TYPE=$(echo "$REBIND_RESP" | jq -r '.token_type // empty')
+REBIND_RESP_JKT=$(echo "$REBIND_RESP" | jq -r '.cnf.jkt // empty')
+NEW_REFRESH=$(echo "$REBIND_RESP" | jq -r '.refresh_token // empty')
+if [ -z "$REBIND_AT" ] || [ "$REBIND_AT" = "null" ]; then
+  echo "❌ Refresh with new DPoP key failed"
+  echo "$REBIND_RESP"
   exit 1
 fi
-echo "✅ Refresh with wrong key rejected"
-rm -f "$MIS_BODY"
+if [ "$REBIND_TYPE" != "DPoP" ] && [ "$REBIND_TYPE" != "dpop" ]; then
+  echo "❌ Expected token_type=DPoP after rebind, got: $REBIND_TYPE"
+  exit 1
+fi
+if [ "$REBIND_RESP_JKT" != "$REBIND_JKT" ]; then
+  echo "❌ Refresh did not rebind cnf.jkt (got $REBIND_RESP_JKT want $REBIND_JKT)"
+  exit 1
+fi
+if [ -z "$NEW_REFRESH" ] || [ "$NEW_REFRESH" = "null" ]; then
+  echo "❌ Rebind refresh did not return a new refresh_token"
+  exit 1
+fi
+echo "✅ Refresh rebound DPoP to new jkt"
+REFRESH_TOKEN="$NEW_REFRESH"
+EXPECTED_JKT="$REBIND_JKT"
 
 echo ""
-echo "📋 Step 6: Refresh with matching DPoP key must succeed..."
-PROOF_RF=$(go run "$ROOT_DIR/scripts/dpop-proof" -htm POST -htu "$HTU" -key "$KEY_FILE" | sed -n '1p')
+echo "📋 Step 6: Refresh with the rebound DPoP key must succeed..."
+PROOF_RF=$(go run "$ROOT_DIR/scripts/dpop-proof" -htm POST -htu "$HTU" -key "$REBIND_KEY" | sed -n '1p')
 RF_RESP=$(curl -s -X POST "$OAUTH2_SERVER_URL/token" \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
   -H "Content-Type: application/x-www-form-urlencoded" \
@@ -169,7 +188,7 @@ NEW_JKT=$(echo "$RF_RESP" | jq -r '.cnf.jkt // empty')
 NEW_RT=$(echo "$RF_RESP" | jq -r '.refresh_token // empty')
 
 if [ -z "$NEW_AT" ] || [ "$NEW_AT" = "null" ]; then
-  echo "❌ Refresh with matching DPoP failed"
+  echo "❌ Refresh with rebound DPoP key failed"
   echo "$RF_RESP"
   exit 1
 fi
@@ -178,10 +197,10 @@ if [ "$NEW_TYPE" != "DPoP" ] && [ "$NEW_TYPE" != "dpop" ]; then
   exit 1
 fi
 if [ "$NEW_JKT" != "$EXPECTED_JKT" ]; then
-  echo "❌ Refresh did not preserve cnf.jkt (got $NEW_JKT want $EXPECTED_JKT)"
+  echo "❌ Refresh did not preserve rebound cnf.jkt (got $NEW_JKT want $EXPECTED_JKT)"
   exit 1
 fi
-echo "✅ Refresh preserved DPoP binding (jkt matches)"
+echo "✅ Refresh preserved rebound DPoP binding (jkt matches)"
 if [ -n "$NEW_RT" ] && [ "$NEW_RT" != "null" ]; then
   echo "✅ New refresh token issued"
 fi

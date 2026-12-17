@@ -20,6 +20,7 @@ type UpstreamSessionData struct {
 	ProxyCodeChallenge    string
 	ClientID              string // Client ID for consent checking
 	DPoPJKT               string // RFC 9449 authorization-time DPoP key thumbprint
+	RequestURI            string // PAR request_uri; deleted when auth completes
 	// Device flow specific fields
 	UpstreamDeviceCode      string
 	UpstreamUserCode        string

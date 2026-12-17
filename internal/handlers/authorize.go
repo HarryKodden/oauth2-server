@@ -267,6 +267,21 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 		http.Error(w, "invalid_request: redirect_uri is missing from the request", http.StatusBadRequest)
 		return
 	}
+	if rt := strings.TrimSpace(q.Get("response_type")); rt != "" && rt != "code" {
+		h.Log.Warnf("⚠️ [PROXY-AUTH] rejecting response_type=%q", rt)
+		http.Error(w, "invalid_request: response_type must be code", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(q.Get("code_challenge")) == "" {
+		h.Log.Warnf("⚠️ [PROXY-AUTH] code_challenge missing after PAR merge (client_id=%s)", clientID)
+		http.Error(w, "invalid_request: code_challenge / code_challenge_method are missing from the request", http.StatusBadRequest)
+		return
+	}
+	if m := strings.TrimSpace(q.Get("code_challenge_method")); m != "" && !strings.EqualFold(m, "S256") {
+		h.Log.Warnf("⚠️ [PROXY-AUTH] rejecting code_challenge_method=%q", m)
+		http.Error(w, "invalid_request: code_challenge_method must be S256", http.StatusBadRequest)
+		return
+	}
 
 	client, customClient, ok := h.proxyAuthorizeClient(w, r, clientID)
 	if !ok {
@@ -279,6 +294,7 @@ func (h *AuthorizeHandler) handleProxyAuthorize(w http.ResponseWriter, r *http.R
 	}
 
 	proxyState, proxyNonce, originalCodeChallenge := h.storeProxyAuthorizeSession(q, clientID, redirectURI, dpopJKT)
+	dropConsumedRequestURI(r)
 
 	authzEndpoint, ok := h.proxyAuthzEndpoint(w)
 	if !ok {
@@ -316,28 +332,26 @@ func (h *AuthorizeHandler) mergeProxyPAR(w http.ResponseWriter, r *http.Request)
 
 	h.Log.Printf("✅ [PROXY-AUTH] [PAR] Retrieved stored parameters for client %s", parRequest.ClientID)
 
+	// FAPI2: only client_id (+ request_uri) belong on the front channel; PAR params win.
+	// Drop front-channel-only values (e.g. state outside the pushed request).
+	merged := make(url.Values)
 	for key, value := range parRequest.Parameters {
-		if _, exists := r.Form[key]; !exists {
-			r.Form[key] = []string{value}
-			h.Log.Printf("🔄 [PROXY-AUTH] [PAR] Added stored parameter: %s = %s", key, value)
-		}
+		merged.Set(key, value)
+		h.Log.Printf("🔄 [PROXY-AUTH] [PAR] Applied stored parameter: %s = %s", key, value)
 	}
+	if formClientID != "" {
+		merged.Set("client_id", formClientID)
+	} else if merged.Get("client_id") == "" {
+		merged.Set("client_id", parRequest.ClientID)
+	}
+	merged.Set("request_uri", requestURI)
+	r.Form = merged
+	r.PostForm = merged
 
-	if formClientID == "" {
-		r.Form.Set("client_id", parRequest.ClientID)
-		h.Log.Printf("🔄 [PROXY-AUTH] [PAR] Set client_id from stored request: %s", parRequest.ClientID)
-	}
-	dropConsumedRequestURI(r)
-
-	if r.Method == http.MethodHead {
-		h.Log.Printf("🔍 [PROXY-AUTH] [PAR] Skipping PAR deletion for HEAD request")
-		return true
-	}
-	if err := h.Storage.DeletePARRequest(r.Context(), requestURI); err != nil {
-		h.Log.Warnf("⚠️ [PROXY-AUTH] [PAR] Failed to delete used PAR request: %v", err)
-		return true
-	}
-	h.Log.Printf("✅ [PROXY-AUTH] [PAR] Deleted used PAR request: %s", requestURI)
+	// Defer PAR deletion until authorization completes (callback), so pre-auth
+	// reuse of request_uri succeeds (FAPI2 one-time-use guidance).
+	// request_uri stays on the form briefly so the proxy session can record it;
+	// handleProxyAuthorize drops it after storeProxyAuthorizeSession.
 	return true
 }
 
@@ -392,6 +406,7 @@ func (h *AuthorizeHandler) storeProxyAuthorizeSession(q url.Values, clientID, re
 		ProxyCodeChallenge:    proxyCodeChallenge,
 		ClientID:              clientID,
 		DPoPJKT:               dpopJKT,
+		RequestURI:            q.Get("request_uri"),
 	}
 	h.Log.Printf("✅ [PROXY-AUTH] Session data stored")
 	return proxyState, proxyNonce, originalCodeChallenge
@@ -758,10 +773,34 @@ func (h *AuthorizeHandler) handlePushedAuthorizeRequest(w http.ResponseWriter, r
 		return
 	}
 
+	// RFC 9126: request_uri must not appear in the PAR request body.
+	if r.Form.Get("request_uri") != "" {
+		h.Log.Warnf("⚠️ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Rejecting PAR that includes request_uri")
+		writePARError(w, http.StatusBadRequest, "invalid_request", "request_uri must not be included in a pushed authorization request")
+		return
+	}
+
 	// FAPI2-SP-FINAL §5.3.2.2-6: redirect_uri is required in pushed authorization requests.
 	if strings.TrimSpace(r.Form.Get("redirect_uri")) == "" {
 		h.Log.Warnf("⚠️ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Rejecting PAR without redirect_uri (client_id=%s)", clientID)
 		writePARError(w, http.StatusBadRequest, "invalid_request", "redirect_uri is missing from the request")
+		return
+	}
+
+	if rt := strings.TrimSpace(r.Form.Get("response_type")); rt != "" && rt != "code" {
+		h.Log.Warnf("⚠️ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Rejecting PAR response_type=%q", rt)
+		writePARError(w, http.StatusBadRequest, "invalid_request", "response_type must be code")
+		return
+	}
+
+	if strings.TrimSpace(r.Form.Get("code_challenge")) == "" {
+		h.Log.Warnf("⚠️ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Rejecting PAR without code_challenge")
+		writePARError(w, http.StatusBadRequest, "invalid_request", "code_challenge is required")
+		return
+	}
+	if m := strings.TrimSpace(r.Form.Get("code_challenge_method")); !strings.EqualFold(m, "S256") {
+		h.Log.Warnf("⚠️ [PUSHED-AUTHORIZE-REQUEST-HANDLER] Rejecting PAR code_challenge_method=%q", m)
+		writePARError(w, http.StatusBadRequest, "invalid_request", "code_challenge_method must be S256")
 		return
 	}
 

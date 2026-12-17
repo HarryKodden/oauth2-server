@@ -134,25 +134,24 @@ if [ "$HTTP_CODE" = "200" ]; then
 fi
 echo "✅ UserInfo rejected Bearer for DPoP-bound token (HTTP $HTTP_CODE)"
 
-# --- Without DPoP, classic Bearer tokens still work ---
+# --- When DPoP is enabled, FAPI2 sender-constrain requires a proof at /token ---
 echo ""
-echo "📋 Step 6: Classic Bearer issuance still works without DPoP header..."
-BEARER_RESP=$(curl -s -X POST "$BASE_URL/token" \
+echo "📋 Step 6: Token request without DPoP must fail when DPoP is enabled..."
+NO_DPOP_RESP=$(curl -s -X POST "$BASE_URL/token" \
   -u "$CLIENT_ID:$CLIENT_SECRET" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "grant_type=client_credentials&scope=openid profile")
-BEARER_TYPE=$(echo "$BEARER_RESP" | jq -r '.token_type // empty' | tr '[:upper:]' '[:lower:]')
-BEARER_TOKEN=$(echo "$BEARER_RESP" | jq -r '.access_token // empty')
-if [ -z "$BEARER_TOKEN" ] || [ "$BEARER_TOKEN" = "null" ]; then
-  echo "❌ Bearer token issuance failed"
-  echo "$BEARER_RESP"
+NO_DPOP_TOKEN=$(echo "$NO_DPOP_RESP" | jq -r '.access_token // empty')
+if [ -n "$NO_DPOP_TOKEN" ] && [ "$NO_DPOP_TOKEN" != "null" ]; then
+  echo "❌ Token endpoint issued a token without DPoP while DPoP is enabled"
+  echo "$NO_DPOP_RESP"
   exit 1
 fi
-if [ "$BEARER_TYPE" != "bearer" ]; then
-  echo "❌ Expected token_type=bearer without DPoP, got: $BEARER_TYPE"
+if ! echo "$NO_DPOP_RESP" | grep -Eqi 'invalid_request|DPoP|dpop'; then
+  echo "❌ Expected DPoP-required error, got: $NO_DPOP_RESP"
   exit 1
 fi
-echo "✅ Non-DPoP clients still receive Bearer tokens"
+echo "✅ Token endpoint rejects requests without DPoP when DPoP is enabled"
 
 echo ""
 echo "✅ RFC 9449 DPoP test completed successfully"
