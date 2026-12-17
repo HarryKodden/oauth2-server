@@ -14,9 +14,9 @@ func TestMergeUpstreamKeepsPrivateKeyJWT(t *testing.T) {
 			"client_secret_post",
 			"none",
 		},
-		"code_challenge_methods_supported":        []interface{}{"plain", "S256"},
-		"id_token_signing_alg_values_supported":  []interface{}{"RS256"},
-		"userinfo_signing_alg_values_supported":  []interface{}{"RS256"},
+		"code_challenge_methods_supported":      []interface{}{"plain", "S256"},
+		"id_token_signing_alg_values_supported": []interface{}{"RS256"},
+		"userinfo_signing_alg_values_supported": []interface{}{"RS256"},
 	}
 
 	mergeUpstreamDiscoveryMetadata(local, upstream)
