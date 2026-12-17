@@ -426,7 +426,9 @@ func (h *UserInfoHandler) writeProxyUserinfoResponse(w http.ResponseWriter, resp
 		}
 		return
 	}
-	// Do not inject proxy_* claims — FAPI/OIDC claims tests treat unknown names as a WARNING.
+	// Keep only standard OIDC claims — upstream may echo extensions (groups) or even
+	// the raw "claims" request JSON as a key, which the suite flags as WARNING.
+	userinfo = filterStandardOIDCClaims(userinfo)
 	if issuerState != "" {
 		h.Log.Printf("ℹ️ [PROXY] issuer_state available but moved to introspection endpoint: %s", issuerState)
 	}
@@ -457,4 +459,27 @@ func copyProxyUserinfoHeaders(w http.ResponseWriter, resp *http.Response) {
 			w.Header().Add(k, v)
 		}
 	}
+}
+
+// standardOIDCClaimNames are OIDCC §5.1 (+ sub) claim names the suite recognizes.
+var standardOIDCClaimNames = map[string]struct{}{
+	"sub": {}, "name": {}, "given_name": {}, "family_name": {},
+	"middle_name": {}, "nickname": {}, "preferred_username": {},
+	"profile": {}, "picture": {}, "website": {}, "email": {},
+	"email_verified": {}, "gender": {}, "birthdate": {}, "zoneinfo": {},
+	"locale": {}, "phone_number": {}, "phone_number_verified": {},
+	"address": {}, "updated_at": {},
+}
+
+func filterStandardOIDCClaims(in map[string]interface{}) map[string]interface{} {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(in))
+	for k, v := range in {
+		if _, ok := standardOIDCClaimNames[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
 }

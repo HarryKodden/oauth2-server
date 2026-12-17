@@ -53,6 +53,12 @@ func (h *TokenHandler) handleProxyRefreshToken(w http.ResponseWriter, r *http.Re
 		writeTokenJSONError(w, http.StatusBadRequest, "invalid_client", "client not found")
 		return
 	}
+	// Refresh tokens are bound to the issuing client (RFC 6749 §6 / FAPI2).
+	if issuedTo := refreshSessionClientID(refreshSession); issuedTo != "" && clientID != "" && issuedTo != clientID {
+		h.Log.Errorf("❌ [PROXY-REFRESH] Refresh token issued to %s, presented by %s", issuedTo, clientID)
+		writeTokenJSONError(w, http.StatusBadRequest, "invalid_grant", "refresh token was not issued to this client")
+		return
+	}
 
 	upstreamRefreshToken, _ := upstreamTokens["refresh_token"].(string)
 	if upstreamRefreshToken == "" {
@@ -67,6 +73,13 @@ func (h *TokenHandler) handleProxyRefreshToken(w http.ResponseWriter, r *http.Re
 		return
 	}
 	h.createProxyTokensForRefresh(w, r, upstreamTokenResp, clientID, fositeClient, refreshSession.GetSession(), proxyRefreshToken)
+}
+
+func refreshSessionClientID(refreshSession fosite.Requester) string {
+	if refreshSession == nil || refreshSession.GetClient() == nil {
+		return ""
+	}
+	return refreshSession.GetClient().GetID()
 }
 
 func (h *TokenHandler) loadProxyRefreshSession(ctx context.Context, w http.ResponseWriter, proxyRefreshToken string) (fosite.Requester, string, string, bool) {

@@ -232,6 +232,25 @@ func extractDPoPProofClaims(claims map[string]interface{}, method, htu string, m
 	if iat.After(now.Add(maxSkew)) || iat.Before(now.Add(-maxSkew)) {
 		return nil, ErrClockSkew
 	}
+	// nbf/exp are optional (RFC 9449 §4.2) but must be honored when present.
+	if raw, ok := claims["nbf"]; ok && raw != nil {
+		nbf, err := claimAsTime(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid nbf: %v", ErrInvalidProof, err)
+		}
+		if now.Add(maxSkew).Before(nbf) {
+			return nil, ErrClockSkew
+		}
+	}
+	if raw, ok := claims["exp"]; ok && raw != nil {
+		exp, err := claimAsTime(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid exp: %v", ErrInvalidProof, err)
+		}
+		if now.Add(-maxSkew).After(exp) {
+			return nil, ErrClockSkew
+		}
+	}
 	ath, _ := claims["ath"].(string)
 	nonce, _ := claims["nonce"].(string)
 	return &Proof{

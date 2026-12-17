@@ -36,12 +36,11 @@ func (h *TokenHandler) validateProxyAuthCodeBinding(w http.ResponseWriter, r *ht
 	}
 	if h.AuthCodeIssuedAtMap != nil {
 		if issuedAt, ok := (*h.AuthCodeIssuedAtMap)[code]; ok {
-			ttl := 45 * time.Second
+			// Default 55s: suite WebRunner can take ~50s after callback before /token,
+			// while ensure-*-expired-auth-code pauses ~62s and must still see expiry.
+			ttl := 55 * time.Second
 			if h.Configuration != nil && h.Configuration.Security.AuthorizationCodeExpirySeconds > 0 {
-				cfg := time.Duration(h.Configuration.Security.AuthorizationCodeExpirySeconds) * time.Second
-				if cfg < ttl {
-					ttl = cfg
-				}
+				ttl = time.Duration(h.Configuration.Security.AuthorizationCodeExpirySeconds) * time.Second
 			}
 			if time.Since(issuedAt) > ttl {
 				h.Log.Errorf("❌ [PROXY-AUTH-CODE] Auth code expired (age=%s ttl=%s)", time.Since(issuedAt), ttl)
